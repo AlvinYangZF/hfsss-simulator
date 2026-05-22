@@ -145,6 +145,100 @@ owns individual physical block state, counts, and bad/reserved block exclusion.
 The L2P table remains authoritative for whether a logical page is live and where
 it lives physically.
 
+### 6.1 Backend Parallelism Model
+
+The controller simulator must model backend hardware parallelism explicitly.
+Data superblocks express which physical blocks can be operated on in parallel;
+a backend scheduler decides when those operations are actually issued.
+
+The first DSB implementation adds a channel-oriented scheduler:
+
+```c
+enum ftl_backend_op_type {
+    FTL_BACKEND_READ = 0,
+    FTL_BACKEND_PROGRAM = 1,
+    FTL_BACKEND_ERASE = 2,
+};
+
+enum ftl_backend_priority {
+    FTL_BACKEND_HOST_READ = 0,
+    FTL_BACKEND_HOST_WRITE = 1,
+    FTL_BACKEND_GC_RELOCATE_READ = 2,
+    FTL_BACKEND_GC_RELOCATE_WRITE = 3,
+    FTL_BACKEND_GC_ERASE = 4,
+    FTL_BACKEND_BACKGROUND = 5,
+};
+
+struct ftl_backend_op {
+    enum ftl_backend_op_type type;
+    enum ftl_backend_priority priority;
+    union ppn ppn;
+    void *data;
+    void *spare;
+    void (*complete)(struct ftl_backend_op *op, int status);
+    void *opaque;
+};
+
+struct ftl_channel_worker {
+    u32 channel;
+    pthread_t thread;
+    struct op_queue pending;
+    struct completion_heap completions;
+    struct lane_busy_table lane_busy;
+    struct mutex lock;
+    struct condvar cv;
+};
+
+struct ftl_backend_sched {
+    struct ftl_channel_worker *channels;
+    u32 channel_count;
+    u32 channel_thread_count;
+    u32 max_backend_ops_inflight;
+    u32 max_gc_ops_inflight;
+    u32 max_gc_erase_inflight;
+    u32 max_erase_per_channel;
+    u32 max_ops_per_die;
+};
+```
+
+Default scheduler configuration:
+
+```text
+channel_thread_count     = channel_count
+max_backend_ops_inflight = channel_count * dies_per_channel * planes_per_die
+max_gc_ops_inflight      = max(1, max_backend_ops_inflight / 4)
+max_gc_erase_inflight    = channel_count
+max_erase_per_channel    = 1
+max_ops_per_die          = 1
+```
+
+For a 16-channel configuration, the simulator creates 16 channel workers. Each
+worker models an independent hardware channel engine. Commands on different
+channels can run concurrently. Commands on the same channel are issued through
+that channel worker, so channel bus usage remains serialized while NAND array
+busy time can overlap across distinct dies and planes on that channel.
+
+The scheduler enforces:
+
+1. Per-channel admission through the owning channel worker.
+2. Per-die mutual exclusion with `max_ops_per_die == 1` by default.
+3. Global inflight limits to prevent unbounded backend work.
+4. GC-specific limits so relocation and erase cannot starve host I/O.
+5. Operation priority:
+   `HOST_READ > HOST_WRITE > GC_RELOCATE_READ > GC_RELOCATE_WRITE > GC_ERASE > BACKGROUND`.
+
+The existing HAL APIs remain usable by having each channel worker call the
+single-operation HAL entry points. The scheduler provides parallelism by running
+multiple channel workers and by routing operations to the correct worker from
+the PPN channel field. HAL batch commands are an optimization for a later phase,
+not a requirement for the first DSB implementation.
+
+All NAND data-path read, program, erase, and GC relocation operations must route
+through this scheduler once the DSB feature is enabled. Direct synchronous HAL
+calls are allowed only for initialization, teardown, and explicitly documented
+metadata persistence paths. This keeps host I/O, GC, TRIM-triggered cleanup, and
+sanitize erase behavior under the same channel-parallel simulation model.
+
 ## 7. Data Structures
 
 ### 7.1 Data Superblock State
@@ -155,20 +249,27 @@ enum ftl_dsb_state {
     FTL_DSB_OPEN = 1,
     FTL_DSB_CLOSED = 2,
     FTL_DSB_GC = 3,
-    FTL_DSB_RETIRED = 4,
+    FTL_DSB_ERASING = 4,
+    FTL_DSB_RETIRED = 5,
 };
 ```
 
 State transitions:
 
 ```text
-FREE -> OPEN -> CLOSED -> GC -> FREE
-                         \     \
-                          \     -> RETIRED
-                           -> RETIRED
+FREE -> OPEN -> CLOSED -> GC -> ERASING -> FREE
+                         \       \          \
+                          \       \          -> RETIRED
+                           \       -> RETIRED
+                            -> RETIRED
 
 GC -> CLOSED   when relocation aborts without data loss
 ```
+
+`FTL_DSB_ERASING` means all live mappings have already been relocated or
+invalidated and the group is waiting for member block erase completions. Once a
+DSB enters `ERASING`, it cannot return to `CLOSED` because no valid L2P entries
+are allowed to point into the victim group.
 
 ### 7.2 Data Superblock Member
 
@@ -230,6 +331,7 @@ struct ftl_dsb_mgr {
     u32 min_width;
     u32 parity_width;
     bool enabled;
+    struct ftl_backend_sched *backend_sched;
 
     struct mutex lock;
 };
@@ -321,6 +423,20 @@ The first implementation keeps one host-write open DSB and one GC-destination
 open DSB per FTL context. A separate optimization phase can add multiple open
 DSBs keyed by namespace or workload class.
 
+Program operations are submitted to the backend scheduler using
+`FTL_BACKEND_HOST_WRITE` priority for foreground writes and
+`FTL_BACKEND_GC_RELOCATE_WRITE` priority for GC destination writes. Sequential
+high-QD writes across a DSB stripe row should therefore produce concurrent
+programs across multiple channel workers when the group spans multiple channels.
+The DSB cursor controls physical placement; the backend scheduler controls issue
+order, media latency, and completion.
+
+For a 16-channel device, a DSB with at least one member per channel can have one
+program from the current stripe row active on each channel at the same simulated
+time, subject to per-die and global inflight limits. If the DSB contains more
+members than channels, the extra members are admitted in channel-local waves
+rather than as unbounded parallel work.
+
 ## 10. Invalid Page Accounting
 
 Invalidation must update both physical block and DSB counters.
@@ -411,13 +527,32 @@ taa_update_if_equal(lba, old_src_ppn, new_dst_ppn)
 If a host write races with GC relocation, host write wins. The GC-written
 destination page becomes unreachable and is reclaimed by a subsequent GC pass.
 
+Relocation uses a bounded pipeline:
+
+```text
+while victim has live pages and relocation tokens are available:
+    submit FTL_BACKEND_GC_RELOCATE_READ for source PPN
+    on read completion:
+        allocate destination PPN from gc_open_dsb
+        submit FTL_BACKEND_GC_RELOCATE_WRITE for destination PPN
+    on program completion:
+        taa_update_if_equal(lba, old_src_ppn, new_dst_ppn)
+```
+
+Relocation concurrency is limited by `max_gc_ops_inflight`, per-channel worker
+admission, and per-die exclusivity. Host reads and host writes always keep
+priority over queued relocation work. This lets GC exploit multiple channels
+without turning relocation into a foreground latency cliff.
+
 ### 11.3 Erase and Reclaim
 
 After live pages are moved:
 
 ```text
-for each active member block:
-    erase physical block
+DSB_GC -> DSB_ERASING
+submit erase for each active member block
+wait for all admitted erase completions
+for each member completion:
     if erase succeeds:
         block_free()
     else:
@@ -427,6 +562,37 @@ for each active member block:
 The data superblock returns to `FREE` only if enough members were successfully
 reclaimed to remain useful in future allocation. Otherwise it transitions to
 `RETIRED`.
+
+DSB erase is a group-level reclaim transaction, but member block erases are
+issued through the backend scheduler. The scheduler may run member erases in
+parallel when the members sit on different channels and dies.
+
+Erase admission rules:
+
+1. Submit one erase request per active member block.
+2. Route each request to the worker for `member.channel`.
+3. Admit at most `max_gc_erase_inflight` erase requests globally.
+4. Admit at most `max_erase_per_channel` erase requests per channel.
+5. Admit at most one erase against the same die when `max_ops_per_die == 1`.
+6. Keep host I/O priority above queued erase requests.
+7. Treat erase completion as asynchronous; DSB state remains `ERASING` until all
+   member completions have been collected.
+
+Default behavior on a 16-channel SSD model:
+
+```text
+16-channel DSB, 16 members, one member per channel:
+    up to 16 member erases can be active concurrently
+
+16-channel DSB, 64 members, four members per channel:
+    erase completes in channel-local waves
+    default upper bound is 16 active erases, one per channel
+```
+
+The implementation must not perform a CPU-side serial erase loop that blocks on
+each member before issuing the next member. A serial loop would preserve logical
+correctness but would fail the simulator goal of modeling controller-level
+channel parallelism.
 
 ### 11.4 Partial Abort
 
@@ -438,6 +604,11 @@ DSB_GC -> DSB_CLOSED
 already relocated mappings remain valid
 victim can be selected again by a subsequent GC pass
 ```
+
+This abort path applies before `FTL_DSB_ERASING` starts. After the first member
+erase is admitted, the victim is already unmapped and must complete reclaim as
+`FREE` or `RETIRED`; failed member erases are handled by marking individual
+blocks bad.
 
 ## 12. TRIM / DSM / Deallocate Design
 
@@ -768,13 +939,32 @@ int dsb_free(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb);
 struct ftl_data_superblock *dsb_find_victim(struct ftl_dsb_mgr *mgr,
                                             enum gc_policy policy);
 int dsb_mark_ppn_invalid(struct ftl_dsb_mgr *mgr, union ppn ppn);
+int dsb_reclaim_async(struct ftl_dsb_mgr *mgr,
+                      struct ftl_data_superblock *dsb);
 ```
+
+Backend scheduler API:
+
+```c
+int backend_sched_init(struct ftl_backend_sched *sched,
+                       const struct ftl_config *cfg);
+void backend_sched_cleanup(struct ftl_backend_sched *sched);
+int backend_sched_submit(struct ftl_backend_sched *sched,
+                         struct ftl_backend_op *op);
+void backend_sched_wait_group(struct ftl_backend_group *group);
+```
+
+`backend_sched_submit()` is non-blocking after queue admission. Completion is
+reported through `op->complete`. `backend_sched_wait_group()` is used only by
+operations that need a group barrier, such as DSB erase reclaim or a test that
+must wait for deterministic completion.
 
 FTL context addition:
 
 ```c
 struct ftl_ctx {
     ...
+    struct ftl_backend_sched backend_sched;
     struct ftl_dsb_mgr dsb_mgr;
     struct ftl_data_superblock *host_open_dsb;
     struct ftl_data_superblock *gc_open_dsb;
@@ -791,25 +981,34 @@ headers still require it. New placement code uses DSB cursors.
 Add DSB structs, initialization, allocation, state transitions, and tests.
 Do not change host write placement yet.
 
-### Phase 2: Host Write Placement
+### Phase 2: Backend Channel Scheduler
+
+Add the backend scheduler, one channel worker per configured channel, priority
+queues, per-die exclusivity, and inflight counters. Route test-only synthetic
+read/program/erase requests through it before changing the FTL data path.
+
+### Phase 3: Host Write Placement
 
 Route `ftl_write_page()` and `ftl_write_page_mt_ex()` through open DSB cursors.
-Reads remain unchanged.
+Read mapping remains page-addressed through L2P, while backend read issue routes
+through the channel scheduler.
 
-### Phase 3: DSB-aware Invalidation and TRIM
+### Phase 4: DSB-aware Invalidation and TRIM
 
 Update overwrite and TRIM paths to update DSB counters.
 
-### Phase 4: DSB-aware GC
+### Phase 5: DSB-aware GC
 
-Move victim selection and relocation from single block to data superblock.
+Move victim selection and relocation from single block to data superblock. Route
+relocation reads, relocation programs, and member block erases through the
+backend scheduler.
 
-### Phase 5: DSB Checkpoint
+### Phase 6: DSB Checkpoint
 
 Add checkpoint format version 2, DSB records, range trim journal entries, and
 recovery rebuild.
 
-### Phase 6: RAID Parity
+### Phase 7: RAID Parity
 
 Add RAID5 parity generation, parity page placement, degraded read recovery, GC
 parity relocation, and parity checkpoint records.
@@ -830,6 +1029,12 @@ RAID6 is a separate feature after RAID5 is stable.
 8. DSB checkpoint round-trips group metadata and members.
 9. Recovery rebuilds DSB counters from L2P.
 10. Large TRIM range journal replay clears all expected mappings.
+11. Backend scheduler creates one worker per configured channel.
+12. Scheduler allows operations on different channels to complete in the same
+    simulated latency window.
+13. Scheduler serializes conflicting operations on the same die when
+    `max_ops_per_die == 1`.
+14. DSB erase admission respects global, per-channel, and per-die limits.
 
 ### Integration Tests
 
@@ -839,6 +1044,12 @@ RAID6 is a separate feature after RAID5 is stable.
 4. TRIM after DSB placement returns `NOENT` internally and zeroes through NBD.
 5. Format NVM and sanitize deallocate all mappings and reset DSB counters.
 6. Recovery after writes, trims, and GC produces the same L2P-visible state.
+7. A 16-channel configuration can have host reads or programs active on all 16
+   channel workers.
+8. A 16-member DSB erase issues member erases across 16 channels concurrently
+   when each member sits on a different channel.
+9. A 64-member DSB erase completes in waves when limited to one erase per
+   channel, without blocking host reads behind queued GC erase work.
 
 ### Performance Tests
 
@@ -849,9 +1060,15 @@ Compare before and after:
 3. mixed read/write/trim workload
 4. GC p99 latency under low free-block pressure
 5. backend die utilization distribution
+6. channel worker utilization distribution
+7. maximum observed host I/O latency while GC erase is active
+8. DSB erase wall-clock simulation time versus member count and channel count
 
 Expected first-order result: sequential and high-QD write workloads distribute
 programs across more backend lanes than the current `(channel, plane)` CWB model.
+For a 16-channel configuration, high-QD sequential writes should show work on
+all 16 channel workers when DSB membership includes one active member per
+channel.
 
 ## 18. Risks and Mitigations
 
@@ -888,6 +1105,25 @@ Mitigation:
 - Track actual `member_count` per group.
 - Add tests for missing bad/reserved/exhausted lanes.
 
+### Risk: Scheduler Nondeterminism
+
+Mitigation:
+
+- Keep scheduler tests on a deterministic simulated clock.
+- Record operation sequence IDs for tie-breaking inside each channel queue.
+- Keep host I/O priority rules explicit and covered by starvation tests.
+- Expose scheduler counters for active reads, programs, erases, and queued GC
+  work.
+
+### Risk: GC Erase Starves Foreground I/O
+
+Mitigation:
+
+- Enforce `max_gc_ops_inflight` and `max_gc_erase_inflight`.
+- Limit default erase admission to one active erase per channel.
+- Keep host read and host write queues above GC queues.
+- Add integration tests that submit host reads while a DSB erase is in progress.
+
 ### Risk: Parity Scope Expansion
 
 Mitigation:
@@ -907,6 +1143,11 @@ The data superblock feature is complete when:
 5. Checkpoint version 2 can persist and recover DSB metadata.
 6. Existing direct API and NBD read-after-trim behavior remains unchanged.
 7. Full firmware tests and blackbox trim verification pass.
+8. A 16-channel configuration runs 16 channel workers and can execute backend
+   operations on all 16 channels concurrently.
+9. DSB erase is implemented as asynchronous per-member erase requests with
+   global, per-channel, and per-die admission limits.
+10. GC relocation uses bounded scheduler tokens and does not starve host I/O.
 
 RAID parity is complete only in its separate feature when:
 
