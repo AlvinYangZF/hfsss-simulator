@@ -30,6 +30,8 @@ struct block_desc {
     u32 erase_count;
     u64 last_write_ts;
     u64 cost;
+    u64 dsb_id;
+    u32 dsb_member;
     struct block_desc *next;
     struct block_desc *prev;
 };
@@ -86,6 +88,11 @@ void block_mgr_cleanup(struct block_mgr *mgr);
 struct block_desc *block_alloc(struct block_mgr *mgr);
 struct block_desc *block_alloc_for_channel_plane(struct block_mgr *mgr,
                                                  u32 channel, u32 plane);
+struct block_desc *block_alloc_for_lane(struct block_mgr *mgr,
+                                        u32 channel,
+                                        u32 chip,
+                                        u32 die,
+                                        u32 plane);
 int block_free(struct block_mgr *mgr, struct block_desc *block);
 int block_mark_closed(struct block_mgr *mgr, struct block_desc *block);
 int block_mark_gc(struct block_mgr *mgr, struct block_desc *block);
