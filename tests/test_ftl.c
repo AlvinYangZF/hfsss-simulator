@@ -794,6 +794,12 @@ static int test_ftl(void)
     /* Initialize FTL */
     ret = ftl_init(&ftl_ctx, &ftl_config, &hal_ctx);
     TEST_ASSERT(ret == HFSSS_OK, "ftl_init should succeed");
+    TEST_ASSERT(ftl_ctx.backend_sched.channel_thread_count == ftl_config.channel_count,
+                "ftl_init creates one backend scheduler worker per channel");
+    TEST_ASSERT(ftl_ctx.dsb_mgr.enabled == true,
+                "ftl_init enables data superblock manager");
+    TEST_ASSERT(ftl_ctx.dsb_mgr.target_width == 4,
+                "ftl_init configures DSB target width from backend lanes");
 
     /* Test write */
     u8 write_data[4096];

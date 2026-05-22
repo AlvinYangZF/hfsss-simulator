@@ -409,10 +409,35 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         sb_recover(&ctx->sb, &ctx->mapping, &ctx->block_mgr);
     }
 
+    ret = backend_sched_init(&ctx->backend_sched, config);
+    if (ret != HFSSS_OK) {
+        sb_cleanup(&ctx->sb);
+        block_mgr_cleanup(&ctx->block_mgr);
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+
+    ret = dsb_mgr_init(&ctx->dsb_mgr, config, &ctx->block_mgr);
+    if (ret != HFSSS_OK) {
+        backend_sched_cleanup(&ctx->backend_sched);
+        sb_cleanup(&ctx->sb);
+        block_mgr_cleanup(&ctx->block_mgr);
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+    ctx->dsb_mgr.backend_sched = &ctx->backend_sched;
+
     /* Initialize GC */
     ret = gc_init(&ctx->gc, config->gc_policy, config->gc_threshold,
                   config->gc_hiwater, config->gc_lowater);
     if (ret != HFSSS_OK) {
+        dsb_mgr_cleanup(&ctx->dsb_mgr);
+        backend_sched_cleanup(&ctx->backend_sched);
+        sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
@@ -424,6 +449,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
     ret = wear_level_init(&ctx->wl);
     if (ret != HFSSS_OK) {
         gc_cleanup(&ctx->gc);
+        dsb_mgr_cleanup(&ctx->dsb_mgr);
+        backend_sched_cleanup(&ctx->backend_sched);
+        sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
@@ -435,6 +463,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
     if (ret != HFSSS_OK) {
         wear_level_cleanup(&ctx->wl);
         gc_cleanup(&ctx->gc);
+        dsb_mgr_cleanup(&ctx->dsb_mgr);
+        backend_sched_cleanup(&ctx->backend_sched);
+        sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
@@ -447,6 +478,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         ecc_cleanup(&ctx->ecc);
         wear_level_cleanup(&ctx->wl);
         gc_cleanup(&ctx->gc);
+        dsb_mgr_cleanup(&ctx->dsb_mgr);
+        backend_sched_cleanup(&ctx->backend_sched);
+        sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
@@ -481,6 +515,8 @@ void ftl_cleanup(struct ftl_ctx *ctx)
     wear_level_cleanup(&ctx->wl);
     gc_flush_dst(&ctx->gc, &ctx->block_mgr);
     gc_cleanup(&ctx->gc);
+    dsb_mgr_cleanup(&ctx->dsb_mgr);
+    backend_sched_cleanup(&ctx->backend_sched);
     sb_cleanup(&ctx->sb);
     block_mgr_cleanup(&ctx->block_mgr);
     mapping_cleanup(&ctx->mapping);
