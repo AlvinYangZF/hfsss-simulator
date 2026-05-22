@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "common/common.h"
@@ -121,6 +122,172 @@ static void test_dsb_manager_allocates_and_transitions_group(void)
     block_mgr_cleanup(&blocks);
 }
 
+static void test_dsb_manager_invalid_inputs_and_low_space(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct block_desc *reserved;
+    struct ftl_data_superblock *dsb;
+    int rc;
+
+    printf("\n=== data_superblock: invalid inputs and low-space rollback ===\n");
+
+    rc = block_mgr_init(&blocks, 1, 1, 1, 1, 4);
+    TEST_ASSERT(rc == HFSSS_OK, "small block_mgr_init succeeds");
+    TEST_ASSERT(dsb_mgr_init(NULL, &cfg, &blocks) == HFSSS_ERR_INVAL,
+                "dsb_mgr_init rejects NULL manager");
+    TEST_ASSERT(dsb_mgr_init(&mgr, NULL, &blocks) == HFSSS_ERR_INVAL,
+                "dsb_mgr_init rejects NULL config");
+    TEST_ASSERT(dsb_mgr_init(&mgr, &cfg, NULL) == HFSSS_ERR_INVAL,
+                "dsb_mgr_init rejects NULL block manager");
+    TEST_ASSERT(dsb_mgr_init(&mgr, &cfg, &blocks) == HFSSS_ERR_NOSPC,
+                "dsb_mgr_init rejects fewer blocks than min width");
+    dsb_mgr_cleanup(NULL);
+    block_mgr_cleanup(&blocks);
+
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die, 1);
+    TEST_ASSERT(rc == HFSSS_OK, "single-block-per-lane block_mgr_init succeeds");
+    reserved = block_alloc_for_lane(&blocks, 1, 0, 1, 1);
+    TEST_ASSERT(reserved != NULL, "pre-allocate one lane to force DSB rollback");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "dsb_mgr_init succeeds for rollback case");
+    TEST_ASSERT(dsb_alloc_open(NULL) == NULL, "dsb_alloc_open rejects NULL manager");
+    mgr.enabled = false;
+    TEST_ASSERT(dsb_alloc_open(&mgr) == NULL, "dsb_alloc_open rejects disabled manager");
+    mgr.enabled = true;
+    dsb = dsb_alloc_open(&mgr);
+    TEST_ASSERT(dsb == NULL, "dsb_alloc_open rolls back below min width");
+    TEST_ASSERT(mgr.free_list != NULL, "rolled-back DSB returns to free list");
+    TEST_ASSERT(block_get_free_count(&blocks) == 7,
+                "rollback restored every DSB-owned block");
+    TEST_ASSERT(block_free(&blocks, reserved) == HFSSS_OK,
+                "pre-allocated lane block can be returned");
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
+static void test_dsb_manager_multiple_groups_and_victims(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *first;
+    struct ftl_data_superblock *second;
+    struct ftl_data_superblock *victim;
+    int rc;
+
+    printf("\n=== data_superblock: victim policies and free-list exhaustion ===\n");
+
+    cfg.blocks_per_plane = 2;
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "dsb_mgr_init succeeds");
+
+    first = dsb_alloc_open(&mgr);
+    second = dsb_alloc_open(&mgr);
+    TEST_ASSERT(first != NULL, "first DSB alloc succeeds");
+    TEST_ASSERT(second != NULL, "second DSB alloc succeeds");
+    if (first && second) {
+        first->last_write_ts = 20;
+        second->last_write_ts = 10;
+        first->erase_count_min = 2;
+        second->erase_count_min = 0;
+        atomic_store(&first->valid_pages, 6);
+        atomic_store(&first->invalid_pages, 2);
+        atomic_store(&second->valid_pages, 2);
+        atomic_store(&second->invalid_pages, 6);
+
+        TEST_ASSERT(dsb_close(&mgr, second) == HFSSS_OK, "close second succeeds");
+        TEST_ASSERT(dsb_close(&mgr, first) == HFSSS_OK, "close first succeeds");
+        TEST_ASSERT(dsb_alloc_open(&mgr) == NULL, "free-list exhaustion returns NULL");
+
+        victim = dsb_find_victim(&mgr, GC_POLICY_GREEDY);
+        TEST_ASSERT(victim == second, "greedy victim prefers higher invalid ratio");
+        victim = dsb_find_victim(&mgr, GC_POLICY_FIFO);
+        TEST_ASSERT(victim == second, "FIFO victim prefers oldest write timestamp");
+        victim = dsb_find_victim(&mgr, GC_POLICY_COST_BENEFIT);
+        TEST_ASSERT(victim == second, "cost-benefit victim prefers lower score");
+
+        TEST_ASSERT(dsb_free(&mgr, first) == HFSSS_OK,
+                    "closed DSB can be freed directly");
+        TEST_ASSERT(dsb_free(&mgr, second) == HFSSS_OK,
+                    "second closed DSB can be freed directly");
+    }
+    TEST_ASSERT(dsb_find_victim(NULL, GC_POLICY_GREEDY) == NULL,
+                "victim lookup rejects NULL manager");
+
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
+static void test_dsb_mark_ppn_invalid_paths(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *dsb;
+    struct ftl_dsb_member *member;
+    union ppn ppn;
+    int rc;
+
+    printf("\n=== data_superblock: PPN invalidation accounting ===\n");
+
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "dsb_mgr_init succeeds");
+    dsb = dsb_alloc_open(&mgr);
+    TEST_ASSERT(dsb != NULL, "dsb_alloc_open returns a group");
+
+    ppn.raw = 0;
+    ppn.bits.channel = 1;
+    ppn.bits.chip = 0;
+    ppn.bits.die = 1;
+    ppn.bits.plane = 1;
+    ppn.bits.block = cfg.blocks_per_plane + 1;
+    TEST_ASSERT(dsb_mark_ppn_invalid(NULL, ppn) == HFSSS_ERR_INVAL,
+                "mark invalid rejects NULL manager");
+    TEST_ASSERT(dsb_mark_ppn_invalid(&mgr, ppn) == HFSSS_ERR_NOENT,
+                "mark invalid rejects unknown block");
+
+    if (dsb) {
+        member = &dsb->members[0];
+        ppn.raw = 0;
+        ppn.bits.channel = member->channel;
+        ppn.bits.chip = member->chip;
+        ppn.bits.die = member->die;
+        ppn.bits.plane = member->plane;
+        ppn.bits.block = member->block->block_id;
+        ppn.bits.page = 0;
+        atomic_store(&dsb->valid_pages, 1);
+        atomic_store(&dsb->invalid_pages, 0);
+        TEST_ASSERT(dsb_mark_ppn_invalid(&mgr, ppn) == HFSSS_OK,
+                    "mark invalid succeeds for DSB-owned block");
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 0,
+                    "valid page counter decrements");
+        TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 1,
+                    "invalid page counter increments");
+        member->block->dsb_id = 9999;
+        TEST_ASSERT(dsb_mark_ppn_invalid(&mgr, ppn) == HFSSS_ERR_NOENT,
+                    "mark invalid rejects stale DSB owner id");
+        member->block->dsb_id = dsb->id;
+        TEST_ASSERT(dsb_free(&mgr, dsb) == HFSSS_OK,
+                    "open DSB can be freed after invalidation");
+        TEST_ASSERT(dsb_mark_ppn_invalid(&mgr, ppn) == HFSSS_ERR_NOENT,
+                    "mark invalid rejects block without DSB owner");
+    }
+
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
 int main(void)
 {
     printf("Data superblock tests\n");
@@ -128,6 +295,9 @@ int main(void)
 
     test_block_alloc_for_lane();
     test_dsb_manager_allocates_and_transitions_group();
+    test_dsb_manager_invalid_inputs_and_low_space();
+    test_dsb_manager_multiple_groups_and_victims();
+    test_dsb_mark_ppn_invalid_paths();
 
     printf("\n========================================\n");
     printf("Tests run: %d, Passed: %d, Failed: %d\n",

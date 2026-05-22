@@ -45,6 +45,14 @@ struct order_ctx {
     int index;
 };
 
+struct hold_ctx {
+    pthread_mutex_t lock;
+    pthread_cond_t cv;
+    bool release;
+    _Atomic int started;
+    _Atomic int completed;
+};
+
 static struct ftl_config make_cfg(u32 channels)
 {
     struct ftl_config cfg;
@@ -153,6 +161,52 @@ static void order_complete(struct ftl_backend_op *op, int status)
     }
 }
 
+static void hold_ctx_init(struct hold_ctx *ctx)
+{
+    pthread_mutex_init(&ctx->lock, NULL);
+    pthread_cond_init(&ctx->cv, NULL);
+    ctx->release = false;
+    atomic_store(&ctx->started, 0);
+    atomic_store(&ctx->completed, 0);
+}
+
+static void hold_ctx_release(struct hold_ctx *ctx)
+{
+    pthread_mutex_lock(&ctx->lock);
+    ctx->release = true;
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static void hold_ctx_cleanup(struct hold_ctx *ctx)
+{
+    pthread_cond_destroy(&ctx->cv);
+    pthread_mutex_destroy(&ctx->lock);
+}
+
+static void hold_complete(struct ftl_backend_op *op, int status)
+{
+    struct hold_ctx *ctx = (struct hold_ctx *)op->opaque;
+
+    (void)status;
+    atomic_fetch_add(&ctx->started, 1);
+    pthread_mutex_lock(&ctx->lock);
+    while (!ctx->release) {
+        pthread_cond_wait(&ctx->cv, &ctx->lock);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    atomic_fetch_add(&ctx->completed, 1);
+}
+
+static void count_complete(struct ftl_backend_op *op, int status)
+{
+    _Atomic int *count = (_Atomic int *)op->opaque;
+
+    if (status == HFSSS_OK) {
+        atomic_fetch_add(count, 1);
+    }
+}
+
 static void test_scheduler_defaults(void)
 {
     struct ftl_config cfg = make_cfg(16);
@@ -177,6 +231,48 @@ static void test_scheduler_defaults(void)
                 "default die admission is one operation per die");
 
     backend_sched_cleanup(&sched);
+}
+
+static void test_invalid_inputs_and_group_lifecycle(void)
+{
+    struct ftl_config cfg = make_cfg(1);
+    struct ftl_backend_sched sched;
+    struct ftl_backend_group group;
+    struct ftl_backend_group empty_group;
+    struct ftl_backend_op op;
+    int rc;
+
+    printf("\n=== backend_sched: invalid inputs and group lifecycle ===\n");
+
+    memset(&empty_group, 0, sizeof(empty_group));
+    memset(&op, 0, sizeof(op));
+    backend_sched_cleanup(NULL);
+    backend_sched_group_cleanup(NULL);
+    backend_sched_group_cleanup(&empty_group);
+    backend_sched_wait_group(NULL);
+    backend_sched_wait_group(&empty_group);
+    TEST_ASSERT(backend_sched_group_init(NULL) == HFSSS_ERR_INVAL,
+                "group init rejects NULL");
+    rc = backend_sched_group_init(&group);
+    TEST_ASSERT(rc == HFSSS_OK, "group init succeeds");
+    TEST_ASSERT(group.initialized, "group is marked initialized");
+    backend_sched_wait_group(&group);
+    backend_sched_group_cleanup(&group);
+    TEST_ASSERT(!group.initialized, "group cleanup clears initialization");
+
+    TEST_ASSERT(backend_sched_init(NULL, &cfg) == HFSSS_ERR_INVAL,
+                "scheduler init rejects NULL scheduler");
+    TEST_ASSERT(backend_sched_init(&sched, NULL) == HFSSS_ERR_INVAL,
+                "scheduler init rejects NULL config");
+    cfg.channel_count = 0;
+    TEST_ASSERT(backend_sched_init(&sched, &cfg) == HFSSS_ERR_INVAL,
+                "scheduler init rejects zero channels");
+
+    TEST_ASSERT(backend_sched_submit(NULL, &op) == HFSSS_ERR_INVAL,
+                "submit rejects NULL scheduler");
+    memset(&sched, 0, sizeof(sched));
+    TEST_ASSERT(backend_sched_submit(&sched, &op) == HFSSS_ERR_INVAL,
+                "submit rejects uninitialized scheduler");
 }
 
 static void test_cross_channel_callbacks_run_concurrently(void)
@@ -264,14 +360,162 @@ static void test_same_channel_fifo_order(void)
     backend_sched_cleanup(&sched);
 }
 
+static void test_admission_limits_and_group_wait(void)
+{
+    struct ftl_config cfg = make_cfg(1);
+    struct ftl_backend_sched sched;
+    struct ftl_backend_group group;
+    struct hold_ctx hold;
+    struct ftl_backend_op ops[5];
+    u32 i;
+    int rc;
+
+    printf("\n=== backend_sched: admission limits and group wait ===\n");
+
+    hold_ctx_init(&hold);
+    memset(ops, 0, sizeof(ops));
+    rc = backend_sched_init(&sched, &cfg);
+    TEST_ASSERT(rc == HFSSS_OK, "backend scheduler initializes");
+    rc = backend_sched_group_init(&group);
+    TEST_ASSERT(rc == HFSSS_OK, "group init succeeds");
+
+    for (i = 0; i < sched.max_backend_ops_inflight; i++) {
+        ops[i].type = FTL_BACKEND_PROGRAM;
+        ops[i].priority = FTL_BACKEND_HOST_WRITE;
+        ops[i].ppn = make_ppn(0, i % cfg.dies_per_chip);
+        ops[i].complete = hold_complete;
+        ops[i].opaque = &hold;
+        ops[i].group = &group;
+        TEST_ASSERT(backend_sched_submit(&sched, &ops[i]) == HFSSS_OK,
+                    "submit admitted operation");
+    }
+
+    ops[4].type = FTL_BACKEND_PROGRAM;
+    ops[4].priority = FTL_BACKEND_HOST_WRITE;
+    ops[4].ppn = make_ppn(0, 0);
+    TEST_ASSERT(wait_atomic_eq(&hold.started, 1, 1000),
+                "first admitted operation is running");
+    TEST_ASSERT(backend_sched_submit(&sched, &ops[4]) == HFSSS_ERR_BUSY,
+                "backend inflight cap rejects extra operation");
+    TEST_ASSERT(group.pending == sched.max_backend_ops_inflight,
+                "group tracks admitted operations only");
+
+    hold_ctx_release(&hold);
+    backend_sched_wait_group(&group);
+    TEST_ASSERT(atomic_load(&hold.completed) == (int)sched.max_backend_ops_inflight,
+                "wait group observes every admitted completion");
+    TEST_ASSERT(group.pending == 0, "group pending drains to zero");
+    TEST_ASSERT(group.status == HFSSS_OK, "group status remains OK");
+    TEST_ASSERT(ops[0].sequence == 1 && ops[3].sequence == 4,
+                "sequence numbers advance in submit order");
+
+    backend_sched_group_cleanup(&group);
+    backend_sched_cleanup(&sched);
+    hold_ctx_cleanup(&hold);
+}
+
+static void test_gc_erase_limit(void)
+{
+    struct ftl_config cfg = make_cfg(1);
+    struct ftl_backend_sched sched;
+    struct ftl_backend_group group;
+    struct hold_ctx hold;
+    struct ftl_backend_op first;
+    struct ftl_backend_op second;
+    int rc;
+
+    printf("\n=== backend_sched: GC erase admission limit ===\n");
+
+    hold_ctx_init(&hold);
+    memset(&first, 0, sizeof(first));
+    memset(&second, 0, sizeof(second));
+    rc = backend_sched_init(&sched, &cfg);
+    TEST_ASSERT(rc == HFSSS_OK, "backend scheduler initializes");
+    rc = backend_sched_group_init(&group);
+    TEST_ASSERT(rc == HFSSS_OK, "group init succeeds");
+
+    first.type = FTL_BACKEND_ERASE;
+    first.priority = FTL_BACKEND_GC_ERASE;
+    first.ppn = make_ppn(0, 0);
+    first.complete = hold_complete;
+    first.opaque = &hold;
+    first.group = &group;
+    TEST_ASSERT(backend_sched_submit(&sched, &first) == HFSSS_OK,
+                "first GC erase is admitted");
+    TEST_ASSERT(wait_atomic_eq(&hold.started, 1, 1000),
+                "first GC erase is running");
+
+    second.type = FTL_BACKEND_ERASE;
+    second.priority = FTL_BACKEND_GC_ERASE;
+    second.ppn = make_ppn(0, 1);
+    TEST_ASSERT(backend_sched_submit(&sched, &second) == HFSSS_ERR_BUSY,
+                "GC erase cap rejects second erase");
+    TEST_ASSERT(sched.gc_ops_inflight == 1, "GC op inflight counter is charged");
+    TEST_ASSERT(sched.gc_erase_inflight == 1, "GC erase inflight counter is charged");
+
+    hold_ctx_release(&hold);
+    backend_sched_wait_group(&group);
+    TEST_ASSERT(sched.gc_ops_inflight == 0, "GC op inflight counter drains");
+    TEST_ASSERT(sched.gc_erase_inflight == 0, "GC erase inflight counter drains");
+
+    backend_sched_group_cleanup(&group);
+    backend_sched_cleanup(&sched);
+    hold_ctx_cleanup(&hold);
+}
+
+static void test_worker_stop_rejects_submit_and_updates_group(void)
+{
+    struct ftl_config cfg = make_cfg(1);
+    struct ftl_backend_sched sched;
+    struct ftl_backend_group group;
+    struct ftl_backend_op op;
+    _Atomic int completed;
+    int rc;
+
+    printf("\n=== backend_sched: stopped worker submit rejection ===\n");
+
+    memset(&op, 0, sizeof(op));
+    atomic_store(&completed, 0);
+    rc = backend_sched_init(&sched, &cfg);
+    TEST_ASSERT(rc == HFSSS_OK, "backend scheduler initializes");
+    rc = backend_sched_group_init(&group);
+    TEST_ASSERT(rc == HFSSS_OK, "group init succeeds");
+
+    pthread_mutex_lock(&sched.channels[0].lock);
+    sched.channels[0].stop = true;
+    pthread_mutex_unlock(&sched.channels[0].lock);
+
+    op.type = FTL_BACKEND_READ;
+    op.priority = FTL_BACKEND_HOST_READ;
+    op.ppn = make_ppn(0, 0);
+    op.complete = count_complete;
+    op.opaque = &completed;
+    op.group = &group;
+    TEST_ASSERT(backend_sched_submit(&sched, &op) == HFSSS_ERR_BUSY,
+                "submit to stopped worker returns BUSY");
+    backend_sched_wait_group(&group);
+    TEST_ASSERT(group.pending == 0, "group drains after stopped-worker rejection");
+    TEST_ASSERT(group.status == HFSSS_ERR_BUSY,
+                "group records stopped-worker rejection status");
+    TEST_ASSERT(atomic_load(&completed) == 0,
+                "completion callback was not called for stopped-worker rejection");
+
+    backend_sched_group_cleanup(&group);
+    backend_sched_cleanup(&sched);
+}
+
 int main(void)
 {
     printf("Backend scheduler tests\n");
     printf("=======================\n");
 
     test_scheduler_defaults();
+    test_invalid_inputs_and_group_lifecycle();
     test_cross_channel_callbacks_run_concurrently();
     test_same_channel_fifo_order();
+    test_admission_limits_and_group_wait();
+    test_gc_erase_limit();
+    test_worker_stop_rejects_submit_and_updates_group();
 
     printf("\n========================================\n");
     printf("Tests run: %d, Passed: %d, Failed: %d\n",
