@@ -25,6 +25,111 @@ Running the command blocks in this plan directly from `master` is expected to fa
 
 ---
 
+## Implementation Closeout
+
+**Status as of 2026-05-23:** The core refactor landed through PR #129
+(`[codex] Refactor FTL worker routing and runtime maps`) and was merged to
+`master` as merge commit `f2ee50ce19ed9f16a6292e0dc2170a86d61eff22`.
+
+The unchecked task boxes below are preserved as the original implementation
+plan. Treat this closeout section as the authoritative post-merge status.
+
+### Landed In PR #129
+
+- `ftl_mt_submit()` no longer uses `LBA % worker_count` ownership for routing.
+- WRITE, TRIM, and FLUSH route to one mutation worker; READ routes round-robin
+  across configured read workers.
+- Worker idle wait now uses `pthread_cond_wait()` with submit-side wakeup,
+  closing the original idle busy-wait issue for FTL workers.
+- MT host writes allocate through stream-owned DSB open pointers and use the
+  backend scheduler wrapper for NAND program/read operations.
+- Runtime `ftl_map` provides L2P lookup/update/trim, P2L reverse lookup, P2L
+  collision handling, and `ftl_map_update_if_equal()` for GC remap safety.
+- `ftl_map_log` records write, trim, GC remap, and GC skip events in an
+  in-memory ring.
+- `ftl_trim_log` coalesces adjacent/overlapping ranges, and the worker processes
+  large TRIM requests in 4096-page slices with queued-write preemption between
+  slices.
+- Stream placement supports default, sequential, hot-overwrite, and GC streams,
+  with an initial host open-stream cap.
+- DSB internals and checkpoint/recovery internals were not intentionally
+  changed by this refactor.
+
+### Verification Evidence
+
+The PR #129 final fix commit `540b4f293272a6e11a549fed1eaf4fe8fd81d2fd`
+was verified locally before merge with:
+
+```bash
+make -j8 build/bin/test_ftl_map build/bin/test_ftl_map_log \
+  build/bin/test_ftl_trim_log build/bin/test_ftl_stream \
+  build/bin/test_ftl_backend_exec build/bin/test_mt_ftl \
+  build/bin/test_gc_mt
+
+build/bin/test_ftl_map
+build/bin/test_ftl_map_log
+build/bin/test_ftl_trim_log
+build/bin/test_ftl_stream
+build/bin/test_ftl_backend_exec
+build/bin/test_mt_ftl
+build/bin/test_gc_mt
+git diff --check
+```
+
+Observed results:
+
+- `test_ftl_map`: 27/27 passed.
+- `test_ftl_map_log`: 17/17 passed.
+- `test_ftl_trim_log`: 13/13 passed.
+- `test_ftl_stream`: 7/7 passed.
+- `test_ftl_backend_exec`: 8/8 passed.
+- `test_mt_ftl`: 109/109 passed.
+- `test_gc_mt`: 38/38 passed.
+- `git diff --check`: no output.
+
+Closeout verification after merge, run on branch
+`codex/ftl-refactor-closeout` based on `master`
+`f2ee50ce19ed9f16a6292e0dc2170a86d61eff22`:
+
+- `make test`: exited 0.
+- `rg -n "lba % FTL_NUM_WORKERS|req->lba %|worker_id = req->lba" include/ftl src/ftl tests -S`:
+  no matches.
+- `make coverage-clean && make coverage-ut && bash scripts/coverage/ratchet_check.sh`:
+  exited 0.
+- Coverage summary: lines 84.5% (15956/18893), functions 95.1%
+  (1137/1195), branches 67.0% (6929/10345).
+- Ratchet result: PASS against `.coverage-baseline.json` floors
+  (lines 72.1%, functions 82.3%, branches 52.3%).
+- HTML coverage report:
+  `build-cov/coverage/ut/index.html`.
+- Coverage runner warning: 71 workloads passed and 10 workloads returned
+  non-zero under coverage mode while still contributing coverage data:
+  `test_perf_validation`, `systest_data_integrity`,
+  `systest_error_boundary`, `systest_nvme_compliance`,
+  `systest_persistence`, `systest_wear_gc`, `stress_admin_mix`,
+  `stress_mixed`, `stress_mixed_trim`, and `stress_rw`.
+- GitHub issue #5 was commented and closed after confirming the FTL worker idle
+  path now waits on `pthread_cond_wait()` and submit-side wakeups.
+
+### Remaining Follow-Up
+
+- Investigate the coverage-mode warning workloads if the project wants the
+  coverage runner itself to report 0 warning/fail workloads; the regular
+  `make test` run exited 0.
+- Expand `ftl_debug` from the current compact snapshot into the full counter set
+  described in this document: routing, map lookup/update, trim coalescing,
+  stream selection, DSB reserve pressure, backend submit pressure, and long-tail
+  backend waits.
+- Replace the remaining fixed-size worker-array compatibility (`FTL_NUM_WORKERS`)
+  with explicit configured worker counts if/when the simulator needs to avoid
+  starting unused read worker threads.
+- Move GC remap through a mutation-worker barrier in a future cleanup if we want
+  to remove the long-term dual-write shape between `runtime_map` and TAA.
+- Implement the separate FTL dump/rebuild plan in
+  `docs/superpowers/plans/2026-05-23-ftl-dump-rebuild.md`.
+
+---
+
 ## Current Problems This Plan Fixes
 
 The current async FTL path has a single shared `ftl_ctx`, but it still routes front-end work by `req->lba % FTL_NUM_WORKERS` in `src/ftl/ftl_worker.c`. That creates three issues:
