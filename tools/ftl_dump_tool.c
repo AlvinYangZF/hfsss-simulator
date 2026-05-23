@@ -123,34 +123,42 @@ static int inspect_dump(const char *path)
     return HFSSS_OK;
 }
 
-static const char *summary_arg(int argc, char **argv)
+static int parse_rebuild_args(int argc, char **argv,
+                              const char **dump_path,
+                              const char **summary_path)
 {
-    for (int i = 3; i + 1 < argc; i++) {
-        if (strcmp(argv[i], "--summary") == 0) {
-            return argv[i + 1];
-        }
+    if (!argv || !dump_path || !summary_path) {
+        return HFSSS_ERR_INVAL;
+    }
+    if (argc != 5 || strcmp(argv[3], "--summary") != 0 ||
+        argv[4][0] == '\0') {
+        return HFSSS_ERR_INVAL;
     }
 
-    return NULL;
+    *dump_path = argv[2];
+    *summary_path = argv[4];
+    return HFSSS_OK;
 }
 
 static int rebuild_dump(int argc, char **argv)
 {
     struct ftl_dump_rebuild_ctx rebuild;
     struct ftl_dump_rebuild_report report;
-    const char *summary = summary_arg(argc, argv);
+    const char *dump_path = NULL;
+    const char *summary = NULL;
     u8 *data = NULL;
     u64 len = 0;
     int ret;
 
-    if (!summary) {
-        return HFSSS_ERR_INVAL;
+    ret = parse_rebuild_args(argc, argv, &dump_path, &summary);
+    if (ret != HFSSS_OK) {
+        return ret;
     }
 
     memset(&rebuild, 0, sizeof(rebuild));
     memset(&report, 0, sizeof(report));
 
-    ret = read_file(argv[2], &data, &len);
+    ret = read_file(dump_path, &data, &len);
     if (ret != HFSSS_OK) {
         return ret;
     }
@@ -179,8 +187,8 @@ int main(int argc, char **argv)
 
     if (strcmp(argv[1], "inspect") == 0 && argc == 3) {
         ret = inspect_dump(argv[2]);
-    } else if ((strcmp(argv[1], "rebuild") == 0 ||
-                strcmp(argv[1], "compare-p2l") == 0) && argc >= 5) {
+    } else if (strcmp(argv[1], "rebuild") == 0 ||
+               strcmp(argv[1], "compare-p2l") == 0) {
         ret = rebuild_dump(argc, argv);
     } else {
         usage(argv[0]);

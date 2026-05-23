@@ -230,6 +230,12 @@ int ftl_dump_rebuild_apply_sb_journal(
     struct ftl_dump_rebuild_ctx *ctx,
     const struct ftl_dump_sb_journal_record *records,
     u64 count);
+
+/*
+ * Test/helper setter that preserves rebuild sequence ordering. "Force" means
+ * stale-record suppression: an older sequence is treated as a non-fatal no-op,
+ * not as permission to overwrite newer rebuilt state.
+ */
 int ftl_dump_rebuild_force_set(struct ftl_dump_rebuild_ctx *ctx,
                                u64 lba, u64 ppn_raw, u64 sequence);
 int ftl_dump_rebuild_apply_trim_bitmap(
@@ -251,6 +257,13 @@ int ftl_dump_rebuild_compare_p2l_debug(
     struct ftl_dump_rebuild_report *report);
 int ftl_dump_rebuild_report_json(const struct ftl_dump_rebuild_report *report,
                                  char *buf, u64 buf_len);
+
+/*
+ * Non-invasive live dump snapshot. Version 1 supports the legacy flat-L2P
+ * snapshot path for small simulator configs only; large configs return
+ * HFSSS_ERR_NOTSUPP until the multi-level map snapshot path is wired as the
+ * scalable replacement.
+ */
 int ftl_dump_live_to_buffer(struct ftl_ctx *ctx, u32 flags,
                             struct ftl_dump_buffer *out);
 int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
