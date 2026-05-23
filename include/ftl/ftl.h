@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/mutex.h"
 #include "ftl/mapping.h"
+#include "ftl/ftl_dump.h"
 #include "ftl/ftl_map.h"
 #include "ftl/ftl_map_log.h"
 #include "ftl/ftl_trim_log.h"

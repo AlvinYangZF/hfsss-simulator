@@ -8,6 +8,8 @@
 #define FTL_DUMP_VERSION 1u
 #define FTL_DUMP_MAP_PAGE_ENTRIES 512u
 
+struct ftl_ctx;
+
 enum ftl_dump_section_type {
     FTL_DUMP_SECTION_MANIFEST = 1,
     FTL_DUMP_SECTION_L2P_FLAT = 2,
@@ -52,6 +54,10 @@ struct ftl_dump_l2p_record {
     u64 sequence;
     u32 flags;
     u32 reserved;
+};
+
+enum ftl_dump_l2p_flags {
+    FTL_DUMP_L2P_FLAG_VALID = 1u << 0,
 };
 
 enum ftl_dump_map_entry_state {
@@ -166,6 +172,21 @@ struct ftl_dump_rebuild_report {
     u64 crc_failures;
 };
 
+enum ftl_dump_flags {
+    FTL_DUMP_INCLUDE_L2P = 1u << 0,
+    FTL_DUMP_INCLUDE_MULTI_LEVEL_MAP = 1u << 1,
+    FTL_DUMP_INCLUDE_MAP_LOG = 1u << 2,
+    FTL_DUMP_INCLUDE_SB_JOURNAL = 1u << 3,
+    FTL_DUMP_INCLUDE_TRIM = 1u << 4,
+    FTL_DUMP_INCLUDE_P2L_DEBUG = 1u << 5,
+};
+
+struct ftl_dump_buffer {
+    u8 *data;
+    u64 len;
+    u64 cap;
+};
+
 struct ftl_dump_rebuild_ctx {
     struct ftl_dump_rebuild_entry *l2p;
     struct ftl_dump_p2l_entry *p2l;
@@ -228,6 +249,11 @@ int ftl_dump_rebuild_compare_p2l_debug(
     const struct ftl_dump_p2l_debug_record *records,
     u64 count,
     struct ftl_dump_rebuild_report *report);
+int ftl_dump_live_to_buffer(struct ftl_ctx *ctx, u32 flags,
+                            struct ftl_dump_buffer *out);
+int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
+                                 const u8 *data, u64 len);
+void ftl_dump_buffer_cleanup(struct ftl_dump_buffer *buf);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 

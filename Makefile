@@ -161,6 +161,7 @@ TEST_FTL_TRIM_LOG = $(BIN_DIR)/test_ftl_trim_log
 TEST_FTL_DUMP_FORMAT = $(BIN_DIR)/test_ftl_dump_format
 TEST_FTL_DUMP_REBUILD = $(BIN_DIR)/test_ftl_dump_rebuild
 TEST_FTL_DUMP_TRIM = $(BIN_DIR)/test_ftl_dump_trim
+TEST_FTL_DUMP_LIVE = $(BIN_DIR)/test_ftl_dump_live
 TEST_FTL_STREAM = $(BIN_DIR)/test_ftl_stream
 TEST_FTL_BACKEND_EXEC = $(BIN_DIR)/test_ftl_backend_exec
 TEST_TRACE = $(BIN_DIR)/test_trace
@@ -632,6 +633,10 @@ $(TEST_FTL_DUMP_REBUILD): $(TEST_DIR)/test_ftl_dump_rebuild.c $(LIBHFSSS_FTL) $(
 $(TEST_FTL_DUMP_TRIM): $(TEST_DIR)/test_ftl_dump_trim.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_DUMP_LIVE): $(TEST_DIR)/test_ftl_dump_live.c $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
 
 $(TEST_FTL_STREAM): $(TEST_DIR)/test_ftl_stream.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"

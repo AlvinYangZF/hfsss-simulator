@@ -27,6 +27,25 @@ static void test_flat_l2p_dump_round_trip(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_flat_l2p_zero_ppn_requires_valid_flag(void)
+{
+    struct ftl_dump_l2p_record record;
+    struct ftl_dump_rebuild_ctx rebuild;
+    union ppn ppn;
+
+    memset(&record, 0, sizeof(record));
+    memset(&rebuild, 0, sizeof(rebuild));
+    record.lba = 3;
+    record.sequence = 5;
+    record.flags = FTL_DUMP_L2P_FLAG_VALID;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 16) == HFSSS_OK);
+    assert(ftl_dump_rebuild_apply_l2p_records(&rebuild, &record, 1) == HFSSS_OK);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 3, &ppn) == HFSSS_OK);
+    assert(ppn.raw == 0);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 static void test_multilevel_map_page_rebuild(void)
 {
     struct ftl_dump_map_dir_record dir;
@@ -152,6 +171,7 @@ static void test_p2l_debug_mismatch_is_reported_not_applied(void)
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
+    test_flat_l2p_zero_ppn_requires_valid_flag();
     test_multilevel_map_page_rebuild();
     test_write_trim_log_sequence_ordering();
     test_sb_journal_mirror_replay();
