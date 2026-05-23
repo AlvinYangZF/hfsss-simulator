@@ -10,6 +10,13 @@
 
 **Reference:** `docs/superpowers/specs/2026-05-22-data-superblock-design.md`, PR #127 (`codex/data-superblock-phase1`).
 
+**Prerequisites:** Execute this plan only on top of `codex/data-superblock-phase1` or a later branch that already contains:
+- `include/ftl/data_superblock.h` with `struct ftl_dsb_mgr`.
+- `include/ftl/backend_sched.h` and `backend_sched_init`.
+- `build/bin/test_data_superblock`, `build/bin/test_backend_sched`, and `build/bin/test_mt_ftl` build targets.
+
+Running the command blocks in this plan directly from `master` is expected to fail until those DSB/backend-scheduler prerequisites are present.
+
 **Scope Boundaries:**
 - Only FTL-layer files are modified.
 - DSB internal policies are not changed: no DSB bad-block replacement design, no DSB member layout rewrite, no DSB retire mechanism changes.
