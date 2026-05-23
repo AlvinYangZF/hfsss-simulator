@@ -152,6 +152,8 @@ TEST_THERMAL_TEL = $(BIN_DIR)/test_thermal_telemetry
 STRESS_ENTERPRISE = $(BIN_DIR)/stress_enterprise
 TEST_PROC = $(BIN_DIR)/test_proc_interface
 STRESS_STABILITY = $(BIN_DIR)/stress_stability
+STRESS_GC_PRESSURE = $(BIN_DIR)/stress_gc_pressure
+STRESS_BLACKBOX_HEAVY = $(BIN_DIR)/stress_blackbox_heavy
 TEST_LARGE_CAP = $(BIN_DIR)/test_large_capacity
 TEST_IO_QUEUE = $(BIN_DIR)/test_io_queue
 TEST_TAA = $(BIN_DIR)/test_taa
@@ -274,12 +276,12 @@ COVERAGE_E2E_BINS = $(COVERAGE_BIN_DIR)/hfsss-nbd-server
 COVERAGE_BINS = $(COVERAGE_UT_BINS) $(COVERAGE_E2E_BINS)
 
 # Targets
-.PHONY: all clean directories test systest stress-long stress-burn-in bench-cq help \
+.PHONY: all clean directories test systest stress-long stress-burn-in stress-gc-pressure stress-blackbox-heavy bench-cq help \
 	coverage-build coverage-clean coverage-ut coverage-e2e coverage-merge coverage-frontend coverage-frontend-update coverage coverage-selftest \
 	qemu-blackbox qemu-blackbox-list qemu-blackbox-ci qemu-blackbox-soak pre-checkin \
 	setup-guest
 
-all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_DATA_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_FTL_MAP) $(TEST_FTL_MAP_LOG) $(TEST_FTL_TRIM_LOG) $(TEST_FTL_STREAM) $(TEST_FTL_BACKEND_EXEC) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(TEST_BACKEND_SCHED) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
+all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_DATA_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(STRESS_GC_PRESSURE) $(STRESS_BLACKBOX_HEAVY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_FTL_MAP) $(TEST_FTL_MAP_LOG) $(TEST_FTL_TRIM_LOG) $(TEST_FTL_STREAM) $(TEST_FTL_BACKEND_EXEC) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(TEST_BACKEND_SCHED) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
 	@echo "========================================"
 	@echo "HFSSS build complete!"
 	@echo "========================================"
@@ -698,6 +700,14 @@ $(STRESS_STABILITY): $(TEST_DIR)/stress_stability.c $(LIBHFSSS_FTL) $(LIBHFSSS_M
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-media -lhfsss-hal -lhfsss-common -lm $(LDFLAGS)
 
+$(STRESS_GC_PRESSURE): $(TEST_DIR)/stress_gc_pressure.c $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_CTRL) $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
+
+$(STRESS_BLACKBOX_HEAVY): $(TEST_DIR)/stress_blackbox_heavy.c $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_CTRL) $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
+
 $(TEST_LARGE_CAP): $(TEST_DIR)/test_large_capacity.c $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_CTRL) $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
@@ -750,6 +760,26 @@ stress-burn-in: all
 	 STRESS_RESULTS_FILE='$(STRESS_BURN_RESULTS)' \
 	 STRESS_PEAK_RSS_LIMIT_MB='$(STRESS_PEAK_RSS_LIMIT_MB)' \
 	 $(STRESS_STABILITY)
+
+# GC pressure stress test: fill to 95% and sustain random overwrites.
+# Override with:
+#   make stress-gc-pressure STRESS_GC_DURATION=1800 STRESS_GC_FILL_PCT=95
+STRESS_GC_DURATION ?= 600
+STRESS_GC_FILL_PCT ?= 95
+STRESS_GC_CSV      ?= $(BUILD_DIR)/stress_gc_pressure.csv
+stress-gc-pressure: all
+	@echo "Running GC pressure stress test (duration=$(STRESS_GC_DURATION)s, fill=$(STRESS_GC_FILL_PCT)%)..."
+	@$(STRESS_GC_PRESSURE) $(STRESS_GC_DURATION) $(STRESS_GC_FILL_PCT) $(STRESS_GC_CSV)
+
+# Black-box heavy mixed R/W stress test with per-second CSV and latency histograms.
+# Override with:
+#   make stress-blackbox-heavy STRESS_BB_RATIO=50 STRESS_BB_DURATION=600
+STRESS_BB_RATIO    ?= -1
+STRESS_BB_DURATION ?= 0
+STRESS_BB_CSV      ?= $(BUILD_DIR)/stress_blackbox_heavy.csv
+stress-blackbox-heavy: all
+	@echo "Running black-box heavy mixed R/W stress test..."
+	@$(STRESS_BLACKBOX_HEAVY) $(STRESS_BB_RATIO) $(STRESS_BB_DURATION) $(STRESS_BB_CSV)
 
 # System-level tests (Tier 1)
 .PHONY: systest
