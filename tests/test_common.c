@@ -49,6 +49,8 @@ static int test_log(void)
     log_debug(&ctx, "TEST", "This is a debug message");
     log_warn(&ctx, "TEST", "This is a warning message");
     log_error(&ctx, "TEST", "This is an error message");
+    log_trace(&ctx, "TEST", "This trace message is filtered");
+    TEST_ASSERT(ctx.count == 4, "filtered log level should not append an entry");
 
     /* Test log persistence to file */
     const char *test_log_file = "/tmp/hfsss_test.log";
@@ -78,6 +80,28 @@ static int test_log(void)
     }
 
     log_cleanup(&ctx);
+
+    TEST_ASSERT(log_init(NULL, 4, LOG_LEVEL_INFO) == HFSSS_ERR_INVAL,
+                "log_init should reject NULL context");
+    log_set_level(NULL, LOG_LEVEL_INFO);
+    log_set_output_file(NULL, test_log_file);
+    log_cleanup(NULL);
+
+    struct log_ctx small;
+    ret = log_init(&small, 2, LOG_LEVEL_INFO);
+    TEST_ASSERT(ret == HFSSS_OK, "small log_init should succeed");
+    small.use_stdout = 0;
+    log_info(&small, "TEST", "small message 1");
+    log_warn(&small, "TEST", "small message 2");
+    log_error(&small, "TEST", "small message 3");
+    TEST_ASSERT(small.count == 2, "small log keeps ring at capacity");
+    TEST_ASSERT(small.tail == 1, "small log advances tail when full");
+    TEST_ASSERT(strstr(small.buffer[0].message, "small message 3") != NULL,
+                "small log overwrites oldest entry");
+    log_set_output_file(&small, test_log_file);
+    log_info(&small, "TEST", "cleanup closes this file");
+    log_cleanup(&small);
+    remove(test_log_file);
 
     return tests_failed > 0 ? TEST_FAIL : TEST_PASS;
 }

@@ -288,6 +288,177 @@ static void test_dsb_mark_ppn_invalid_paths(void)
     block_mgr_cleanup(&blocks);
 }
 
+static void test_dsb_write_cursor_stripes_across_members(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *open = NULL;
+    struct ftl_dsb_write_target target;
+    bool seen[FTL_DSB_MAX_MEMBERS] = { false };
+    u64 dsb_id = 0;
+    int rc;
+
+    printf("\n=== data_superblock: write cursor striping ===\n");
+
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "dsb_mgr_init succeeds");
+
+    TEST_ASSERT(dsb_reserve_write(NULL, &open, &target) == HFSSS_ERR_INVAL,
+                "reserve rejects NULL manager");
+    TEST_ASSERT(dsb_reserve_write(&mgr, NULL, &target) == HFSSS_ERR_INVAL,
+                "reserve rejects NULL open slot");
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, NULL) == HFSSS_ERR_INVAL,
+                "reserve rejects NULL target");
+
+    for (u32 i = 0; i < 8; i++) {
+        memset(&target, 0, sizeof(target));
+        TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                    "reserve returns a write target");
+        TEST_ASSERT(open != NULL, "reserve opens a host DSB");
+        TEST_ASSERT(target.dsb == open, "target belongs to open DSB");
+        TEST_ASSERT(target.block != NULL, "target has an allocated block");
+        TEST_ASSERT(target.member_index == i, "cursor walks each member");
+        TEST_ASSERT(target.ppn.bits.page == 0, "first row stays on page zero");
+        if (i == 0) {
+            dsb_id = target.dsb->id;
+        }
+        TEST_ASSERT(target.dsb->id == dsb_id, "first row shares one DSB");
+        TEST_ASSERT(target.block->dsb_id == dsb_id, "target block records DSB id");
+        seen[target.member_index] = true;
+        TEST_ASSERT(dsb_commit_write(&mgr, &open, &target) == HFSSS_OK,
+                    "commit records write target");
+    }
+
+    for (u32 i = 0; i < 8; i++) {
+        TEST_ASSERT(seen[i], "each DSB member receives one row-zero write");
+    }
+    TEST_ASSERT(open != NULL, "DSB remains open after one full row");
+    TEST_ASSERT(atomic_load(&open->valid_pages) == 8,
+                "commit increments DSB valid counter");
+    TEST_ASSERT(atomic_load(&open->members[0].block->valid_page_count) == 1,
+                "commit increments member block valid counter");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                "reserve advances to next row");
+    TEST_ASSERT(target.member_index == 0, "next row restarts at member zero");
+    TEST_ASSERT(target.ppn.bits.page == 1, "next row advances page index");
+    TEST_ASSERT(dsb_commit_write(&mgr, &open, &target) == HFSSS_OK,
+                "commit on next row succeeds");
+    TEST_ASSERT(atomic_load(&open->valid_pages) == 9,
+                "DSB valid counter includes next-row write");
+
+    TEST_ASSERT(dsb_commit_write(NULL, &open, &target) == HFSSS_ERR_INVAL,
+                "commit rejects NULL manager");
+    TEST_ASSERT(dsb_commit_write(&mgr, NULL, &target) == HFSSS_ERR_INVAL,
+                "commit rejects NULL open slot");
+    TEST_ASSERT(dsb_commit_write(&mgr, &open, NULL) == HFSSS_ERR_INVAL,
+                "commit rejects NULL target");
+
+    if (open) {
+        TEST_ASSERT(dsb_free(&mgr, open) == HFSSS_OK,
+                    "open DSB can be freed after cursor test");
+    }
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
+static void test_dsb_state_machine_edges(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *open = NULL;
+    struct ftl_data_superblock *dsb;
+    struct ftl_dsb_write_target target;
+    int rc;
+
+    printf("\n=== data_superblock: state machine edge cases ===\n");
+
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "dsb_mgr_init succeeds");
+
+    dsb = dsb_alloc_open(&mgr);
+    TEST_ASSERT(dsb != NULL, "dsb_alloc_open returns an edge-test group");
+    if (!dsb) {
+        dsb_mgr_cleanup(&mgr);
+        block_mgr_cleanup(&blocks);
+        return;
+    }
+
+    TEST_ASSERT(dsb_mark_gc(&mgr, dsb) == HFSSS_ERR_INVAL,
+                "mark GC rejects an OPEN DSB");
+    TEST_ASSERT(dsb_close(&mgr, dsb) == HFSSS_OK, "close succeeds");
+    TEST_ASSERT(dsb_close(&mgr, dsb) == HFSSS_OK,
+                "close is idempotent for CLOSED DSB");
+    TEST_ASSERT(dsb_mark_gc(&mgr, dsb) == HFSSS_OK, "mark GC succeeds");
+    TEST_ASSERT(dsb_mark_gc(&mgr, dsb) == HFSSS_OK,
+                "mark GC is idempotent for GC DSB");
+    TEST_ASSERT(dsb_close(&mgr, dsb) == HFSSS_ERR_INVAL,
+                "close rejects a GC DSB");
+    TEST_ASSERT(dsb_unmark_gc(&mgr, dsb) == HFSSS_OK, "unmark GC succeeds");
+    TEST_ASSERT(dsb_unmark_gc(&mgr, dsb) == HFSSS_OK,
+                "unmark GC is idempotent for CLOSED DSB");
+    TEST_ASSERT(dsb_free(&mgr, dsb) == HFSSS_OK, "free closed DSB succeeds");
+    TEST_ASSERT(dsb_free(&mgr, dsb) == HFSSS_ERR_INVAL,
+                "free rejects an already FREE DSB");
+    TEST_ASSERT(dsb_unmark_gc(&mgr, dsb) == HFSSS_ERR_INVAL,
+                "unmark GC rejects a FREE DSB");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_abort_write(NULL, &open, &target) == HFSSS_ERR_INVAL,
+                "abort rejects NULL manager");
+    TEST_ASSERT(dsb_abort_write(&mgr, NULL, &target) == HFSSS_ERR_INVAL,
+                "abort rejects NULL open slot");
+    TEST_ASSERT(dsb_abort_write(&mgr, &open, NULL) == HFSSS_ERR_INVAL,
+                "abort rejects NULL target");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                "reserve for empty abort succeeds");
+    TEST_ASSERT(block_mark_bad(&blocks, target.block) == HFSSS_OK,
+                "mark reserved target block bad");
+    TEST_ASSERT(dsb_abort_write(&mgr, &open, &target) == HFSSS_OK,
+                "abort frees an empty DSB after bad member deactivation");
+    TEST_ASSERT(open == NULL, "abort clears the caller's open DSB");
+    TEST_ASSERT(target.dsb->state == FTL_DSB_FREE,
+                "empty aborted DSB returns to FREE");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                "reserve for live abort succeeds");
+    atomic_store(&target.dsb->valid_pages, 1);
+    TEST_ASSERT(dsb_close(&mgr, target.dsb) == HFSSS_OK,
+                "close live DSB before abort succeeds");
+    TEST_ASSERT(dsb_abort_write(&mgr, &open, &target) == HFSSS_OK,
+                "abort leaves a live CLOSED DSB in place");
+    TEST_ASSERT(target.dsb->state == FTL_DSB_CLOSED,
+                "live aborted DSB remains CLOSED");
+    TEST_ASSERT(dsb_free(&mgr, target.dsb) == HFSSS_OK,
+                "free live-abort DSB succeeds");
+
+    dsb = dsb_alloc_open(&mgr);
+    TEST_ASSERT(dsb != NULL, "dsb_alloc_open returns bad-member free group");
+    if (dsb) {
+        TEST_ASSERT(block_mark_bad(&blocks, dsb->members[0].block) == HFSSS_OK,
+                    "mark one member bad before DSB free");
+        TEST_ASSERT(dsb_free(&mgr, dsb) == HFSSS_OK,
+                    "free skips bad member instead of returning it to free list");
+    }
+
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
 int main(void)
 {
     printf("Data superblock tests\n");
@@ -298,6 +469,8 @@ int main(void)
     test_dsb_manager_invalid_inputs_and_low_space();
     test_dsb_manager_multiple_groups_and_victims();
     test_dsb_mark_ppn_invalid_paths();
+    test_dsb_write_cursor_stripes_across_members();
+    test_dsb_state_machine_edges();
 
     printf("\n========================================\n");
     printf("Tests run: %d, Passed: %d, Failed: %d\n",

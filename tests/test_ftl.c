@@ -1,12 +1,15 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <assert.h>
 #include "common/log.h"
 #include "media/media.h"
 #include "hal/hal.h"
 #include "ftl/ftl.h"
+#include "ftl/taa.h"
 #include "ftl/ecc.h"
+#include "ftl/error.h"
 #include "ftl/wear_level.h"
 
 #define TEST_PASS 0
@@ -720,6 +723,19 @@ static int test_gc(void)
     TEST_ASSERT(gc_should_trigger(&ctx, 3) == true, "should trigger when free <= threshold");
     TEST_ASSERT(gc_should_trigger(&ctx, 10) == false, "should not trigger when free > threshold");
 
+    struct block_mgr mgr;
+    ret = block_mgr_init(&mgr, 1, 1, 1, 1, 2);
+    TEST_ASSERT(ret == HFSSS_OK, "gc_run empty-manager block_mgr_init should succeed");
+    if (ret == HFSSS_OK) {
+        TEST_ASSERT(gc_run(&ctx, &mgr, NULL, NULL) == HFSSS_ERR_NOENT,
+                    "gc_run should return NOENT when no closed victim exists");
+        ctx.running = true;
+        TEST_ASSERT(gc_run(&ctx, &mgr, NULL, NULL) == HFSSS_ERR_BUSY,
+                    "gc_run should reject a concurrent run");
+        ctx.running = false;
+        block_mgr_cleanup(&mgr);
+    }
+
     gc_cleanup(&ctx);
 
     /* Test NULL handling */
@@ -727,8 +743,493 @@ static int test_gc(void)
                 "gc_init with NULL should fail");
     gc_cleanup(NULL);
     gc_get_stats(NULL, NULL, NULL, NULL, NULL);
+    TEST_ASSERT(gc_run(NULL, NULL, NULL, NULL) == HFSSS_ERR_INVAL,
+                "gc_run with NULL ctx should fail");
 
     return tests_failed > 0 ? TEST_FAIL : TEST_PASS;
+}
+
+static union ppn test_make_ppn(u32 channel, u32 chip, u32 die, u32 plane,
+                               u32 block, u32 page)
+{
+    union ppn ppn;
+
+    ppn.raw = 0;
+    ppn.bits.channel = channel;
+    ppn.bits.chip = chip;
+    ppn.bits.die = die;
+    ppn.bits.plane = plane;
+    ppn.bits.block = block;
+    ppn.bits.page = page;
+    return ppn;
+}
+
+static void test_gc_run_relocates_mapping_ctx_pages(void)
+{
+    struct media_config media_config;
+    struct media_ctx media_ctx;
+    struct hal_nand_dev nand_dev;
+    struct hal_ctx hal_ctx;
+    struct block_mgr mgr;
+    struct mapping_ctx map;
+    struct gc_ctx gc;
+    struct block_desc *victim = NULL;
+    u8 page_buf[4096];
+    u8 read_buf[4096];
+    u8 spare[64];
+    int ret;
+
+    printf("\n=== gc_run relocates mapping_ctx live pages ===\n");
+
+    memset(&media_config, 0, sizeof(media_config));
+    media_config.channel_count = 1;
+    media_config.chips_per_channel = 1;
+    media_config.dies_per_chip = 1;
+    media_config.planes_per_die = 1;
+    media_config.blocks_per_plane = 4;
+    media_config.pages_per_block = 4;
+    media_config.page_size = sizeof(page_buf);
+    media_config.spare_size = sizeof(spare);
+    media_config.nand_type = NAND_TYPE_TLC;
+
+    ret = media_init(&media_ctx, &media_config);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: media_init succeeds");
+    ret = hal_nand_dev_init(&nand_dev, 1, 1, 1, 1, 4, 4,
+                            sizeof(page_buf), sizeof(spare), &media_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: hal_nand_dev_init succeeds");
+    ret = hal_init(&hal_ctx, &nand_dev);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: hal_init succeeds");
+    ret = block_mgr_init(&mgr, 1, 1, 1, 1, 4);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: block_mgr_init succeeds");
+    ret = mapping_init(&map, 8, 64);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: mapping_init succeeds");
+    ret = gc_init(&gc, GC_POLICY_GREEDY, 1, 2, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: gc_init succeeds");
+
+    victim = block_alloc_for_lane(&mgr, 0, 0, 0, 0);
+    TEST_ASSERT(victim != NULL, "gc-relocate: victim allocation succeeds");
+    if (victim) {
+        for (u32 page = 0; page < 2; page++) {
+            memset(page_buf, (int)(0x61 + page), sizeof(page_buf));
+            memset(spare, 0xFF, sizeof(spare));
+            ret = hal_nand_program_sync(&hal_ctx, 0, 0, 0, 0,
+                                        victim->block_id, page,
+                                        page_buf, spare);
+            TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: seed victim page succeeds");
+            ret = mapping_insert(&map, page,
+                                 test_make_ppn(0, 0, 0, 0,
+                                               victim->block_id, page));
+            TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: mapping insert succeeds");
+        }
+        atomic_store(&victim->valid_page_count, 2);
+        atomic_store(&victim->invalid_page_count, 2);
+        ret = block_mark_closed(&mgr, victim);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: victim close succeeds");
+    }
+
+    ret = gc_run(&gc, &mgr, &map, &hal_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: gc_run succeeds");
+    TEST_ASSERT(victim && victim->state == FTL_BLOCK_FREE,
+                "gc-relocate: victim returns to free pool");
+    TEST_ASSERT(gc.dst_block != NULL && gc.dst_page == 2,
+                "gc-relocate: destination block remains open at next page");
+
+    for (u32 lba = 0; lba < 2; lba++) {
+        union ppn ppn;
+        ret = mapping_l2p(&map, lba, &ppn);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: relocated LBA remains mapped");
+        TEST_ASSERT(victim && ppn.bits.block != victim->block_id,
+                    "gc-relocate: relocated LBA no longer points at victim");
+        memset(read_buf, 0, sizeof(read_buf));
+        memset(spare, 0, sizeof(spare));
+        ret = hal_nand_read_sync(&hal_ctx, ppn.bits.channel, ppn.bits.chip,
+                                 ppn.bits.die, ppn.bits.plane,
+                                 ppn.bits.block, ppn.bits.page,
+                                 read_buf, spare);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-relocate: relocated page reads back");
+        memset(page_buf, (int)(0x61 + lba), sizeof(page_buf));
+        TEST_ASSERT(memcmp(read_buf, page_buf, sizeof(read_buf)) == 0,
+                    "gc-relocate: relocated data matches source");
+    }
+
+    u64 gc_count = 0, moved_pages = 0, reclaimed_blocks = 0, gc_write_pages = 0;
+    gc_get_stats(&gc, &gc_count, &moved_pages, &reclaimed_blocks, &gc_write_pages);
+    TEST_ASSERT(gc_count == 1, "gc-relocate: gc_count increments");
+    TEST_ASSERT(moved_pages == 2, "gc-relocate: moved_pages counts live pages");
+    TEST_ASSERT(reclaimed_blocks == 1, "gc-relocate: reclaimed_blocks increments");
+    TEST_ASSERT(gc_write_pages == 2, "gc-relocate: gc_write_pages counts relocated writes");
+
+    gc_cleanup(&gc);
+    mapping_cleanup(&map);
+    block_mgr_cleanup(&mgr);
+    hal_cleanup(&hal_ctx);
+    hal_nand_dev_cleanup(&nand_dev);
+    media_cleanup(&media_ctx);
+}
+
+static void test_gc_run_without_hal_invalidates_victim_mappings(void)
+{
+    struct block_mgr mgr;
+    struct mapping_ctx map;
+    struct gc_ctx gc;
+    struct block_desc *victim;
+    int ret;
+
+    printf("\n=== gc_run without HAL invalidates victim mappings ===\n");
+
+    ret = block_mgr_init(&mgr, 1, 1, 1, 1, 3);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: block_mgr_init succeeds");
+    ret = mapping_init(&map, 4, 16);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: mapping_init succeeds");
+    ret = gc_init(&gc, GC_POLICY_GREEDY, 1, 2, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: gc_init succeeds");
+
+    victim = block_alloc_for_lane(&mgr, 0, 0, 0, 0);
+    TEST_ASSERT(victim != NULL, "gc-nohal: victim allocation succeeds");
+    if (victim) {
+        ret = mapping_insert(&map, 0,
+                             test_make_ppn(0, 0, 0, 0,
+                                           victim->block_id, 0));
+        TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: victim mapping insert succeeds");
+        atomic_store(&victim->valid_page_count, 1);
+        atomic_store(&victim->invalid_page_count, 3);
+        ret = block_mark_closed(&mgr, victim);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: victim close succeeds");
+    }
+
+    ret = gc_run(&gc, &mgr, &map, NULL);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-nohal: gc_run succeeds");
+    TEST_ASSERT(mapping_l2p(&map, 0, &(union ppn){0}) == HFSSS_ERR_NOENT,
+                "gc-nohal: mapping into victim is removed");
+    TEST_ASSERT(victim && victim->state == FTL_BLOCK_FREE,
+                "gc-nohal: victim returns to free pool without HAL erase");
+
+    u64 gc_count = 0, moved_pages = 0, reclaimed_blocks = 0, gc_write_pages = 0;
+    gc_get_stats(&gc, &gc_count, &moved_pages, &reclaimed_blocks, &gc_write_pages);
+    TEST_ASSERT(gc_count == 1, "gc-nohal: gc_count increments");
+    TEST_ASSERT(moved_pages == 0, "gc-nohal: moved_pages remains zero");
+    TEST_ASSERT(reclaimed_blocks == 1, "gc-nohal: reclaimed_blocks increments");
+    TEST_ASSERT(gc_write_pages == 0, "gc-nohal: gc_write_pages remains zero");
+
+    gc_cleanup(&gc);
+    mapping_cleanup(&map);
+    block_mgr_cleanup(&mgr);
+}
+
+static void test_gc_run_mt_relocates_taa_pages_without_dsb(void)
+{
+    struct media_config media_config;
+    struct media_ctx media_ctx;
+    struct hal_nand_dev nand_dev;
+    struct hal_ctx hal_ctx;
+    struct block_mgr mgr;
+    struct taa_ctx taa;
+    struct gc_ctx gc;
+    struct block_desc *victim = NULL;
+    u8 page_buf[4096];
+    u8 read_buf[4096];
+    u8 spare[64];
+    int ret;
+
+    printf("\n=== gc_run_mt relocates TAA live pages without DSB ===\n");
+
+    memset(&media_config, 0, sizeof(media_config));
+    media_config.channel_count = 1;
+    media_config.chips_per_channel = 1;
+    media_config.dies_per_chip = 1;
+    media_config.planes_per_die = 1;
+    media_config.blocks_per_plane = 4;
+    media_config.pages_per_block = 4;
+    media_config.page_size = sizeof(page_buf);
+    media_config.spare_size = sizeof(spare);
+    media_config.nand_type = NAND_TYPE_TLC;
+
+    ret = media_init(&media_ctx, &media_config);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: media_init succeeds");
+    ret = hal_nand_dev_init(&nand_dev, 1, 1, 1, 1, 4, 4,
+                            sizeof(page_buf), sizeof(spare), &media_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: hal_nand_dev_init succeeds");
+    ret = hal_init(&hal_ctx, &nand_dev);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: hal_init succeeds");
+    ret = block_mgr_init(&mgr, 1, 1, 1, 1, 4);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: block_mgr_init succeeds");
+    ret = taa_init(&taa, 8, 64, 2);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: taa_init succeeds");
+    ret = gc_init(&gc, GC_POLICY_GREEDY, 1, 2, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: gc_init succeeds");
+
+    victim = block_alloc_for_lane(&mgr, 0, 0, 0, 0);
+    TEST_ASSERT(victim != NULL, "gc-mt-legacy: victim allocation succeeds");
+    if (victim) {
+        for (u32 page = 0; page < 3; page++) {
+            memset(page_buf, (int)(0x71 + page), sizeof(page_buf));
+            memset(spare, 0xFF, sizeof(spare));
+            ret = hal_nand_program_sync(&hal_ctx, 0, 0, 0, 0,
+                                        victim->block_id, page,
+                                        page_buf, spare);
+            TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: seed victim page succeeds");
+            ret = taa_insert(&taa, page,
+                             test_make_ppn(0, 0, 0, 0,
+                                           victim->block_id, page));
+            TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: TAA insert succeeds");
+        }
+        atomic_store(&victim->valid_page_count, 3);
+        atomic_store(&victim->invalid_page_count, 1);
+        ret = block_mark_closed(&mgr, victim);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: victim close succeeds");
+    }
+
+    ret = gc_run_mt(&gc, &mgr, &taa, &hal_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: gc_run_mt succeeds");
+    TEST_ASSERT(victim && victim->state == FTL_BLOCK_FREE,
+                "gc-mt-legacy: victim returns to free pool");
+    TEST_ASSERT(gc.dst_block != NULL && gc.dst_page == 3,
+                "gc-mt-legacy: destination block remains open at expected page");
+
+    for (u32 lba = 0; lba < 3; lba++) {
+        union ppn ppn;
+        ret = taa_lookup(&taa, lba, &ppn);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: relocated LBA remains mapped");
+        TEST_ASSERT(victim && ppn.bits.block != victim->block_id,
+                    "gc-mt-legacy: relocated LBA no longer points at victim");
+        memset(read_buf, 0, sizeof(read_buf));
+        memset(spare, 0, sizeof(spare));
+        ret = hal_nand_read_sync(&hal_ctx, ppn.bits.channel, ppn.bits.chip,
+                                 ppn.bits.die, ppn.bits.plane,
+                                 ppn.bits.block, ppn.bits.page,
+                                 read_buf, spare);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-legacy: relocated page reads back");
+        memset(page_buf, (int)(0x71 + lba), sizeof(page_buf));
+        TEST_ASSERT(memcmp(read_buf, page_buf, sizeof(read_buf)) == 0,
+                    "gc-mt-legacy: relocated data matches source");
+    }
+
+    u64 gc_count = 0, moved_pages = 0, reclaimed_blocks = 0, gc_write_pages = 0;
+    gc_get_stats(&gc, &gc_count, &moved_pages, &reclaimed_blocks, &gc_write_pages);
+    TEST_ASSERT(gc_count == 1, "gc-mt-legacy: gc_count increments");
+    TEST_ASSERT(moved_pages == 3, "gc-mt-legacy: moved_pages counts live pages");
+    TEST_ASSERT(reclaimed_blocks == 1, "gc-mt-legacy: reclaimed_blocks increments");
+    TEST_ASSERT(gc_write_pages == 3, "gc-mt-legacy: gc_write_pages counts relocated writes");
+
+    gc_cleanup(&gc);
+    taa_cleanup(&taa);
+    block_mgr_cleanup(&mgr);
+    hal_cleanup(&hal_ctx);
+    hal_nand_dev_cleanup(&nand_dev);
+    media_cleanup(&media_ctx);
+}
+
+static void test_gc_run_mt_relocates_taa_pages_with_dsb(void)
+{
+    struct media_config media_config;
+    struct media_ctx media_ctx;
+    struct hal_nand_dev nand_dev;
+    struct hal_ctx hal_ctx;
+    struct block_mgr block_mgr;
+    struct ftl_dsb_mgr dsb_mgr;
+    struct ftl_data_superblock *victim = NULL;
+    struct ftl_data_superblock *gc_open = NULL;
+    struct block_desc *victim_blocks[FTL_DSB_MAX_MEMBERS] = { NULL };
+    struct taa_ctx taa;
+    struct gc_ctx gc;
+    struct ftl_config ftl_config;
+    u8 page_buf[4096];
+    u8 read_buf[4096];
+    u8 spare[64];
+    int ret;
+
+    printf("\n=== gc_run_mt relocates TAA live pages with DSB ===\n");
+
+    memset(&media_config, 0, sizeof(media_config));
+    media_config.channel_count = 2;
+    media_config.chips_per_channel = 1;
+    media_config.dies_per_chip = 1;
+    media_config.planes_per_die = 2;
+    media_config.blocks_per_plane = 4;
+    media_config.pages_per_block = 4;
+    media_config.page_size = sizeof(page_buf);
+    media_config.spare_size = sizeof(spare);
+    media_config.nand_type = NAND_TYPE_TLC;
+
+    ret = media_init(&media_ctx, &media_config);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: media_init succeeds");
+    ret = hal_nand_dev_init(&nand_dev, media_config.channel_count,
+                            media_config.chips_per_channel,
+                            media_config.dies_per_chip,
+                            media_config.planes_per_die,
+                            media_config.blocks_per_plane,
+                            media_config.pages_per_block,
+                            media_config.page_size,
+                            media_config.spare_size,
+                            &media_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: hal_nand_dev_init succeeds");
+    ret = hal_init(&hal_ctx, &nand_dev);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: hal_init succeeds");
+    ret = block_mgr_init(&block_mgr, media_config.channel_count,
+                         media_config.chips_per_channel,
+                         media_config.dies_per_chip,
+                         media_config.planes_per_die,
+                         media_config.blocks_per_plane);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: block_mgr_init succeeds");
+
+    memset(&ftl_config, 0, sizeof(ftl_config));
+    ftl_config.total_lbas = 16;
+    ftl_config.page_size = media_config.page_size;
+    ftl_config.pages_per_block = media_config.pages_per_block;
+    ftl_config.blocks_per_plane = media_config.blocks_per_plane;
+    ftl_config.planes_per_die = media_config.planes_per_die;
+    ftl_config.dies_per_chip = media_config.dies_per_chip;
+    ftl_config.chips_per_channel = media_config.chips_per_channel;
+    ftl_config.channel_count = media_config.channel_count;
+    ftl_config.op_ratio = 10;
+    ftl_config.gc_policy = GC_POLICY_GREEDY;
+    ftl_config.gc_threshold = 1;
+    ftl_config.gc_hiwater = 2;
+    ftl_config.gc_lowater = 0;
+
+    ret = dsb_mgr_init(&dsb_mgr, &ftl_config, &block_mgr);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: dsb_mgr_init succeeds");
+    ret = taa_init(&taa, 16, 64, 2);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: taa_init succeeds");
+    ret = gc_init(&gc, GC_POLICY_GREEDY, 1, 2, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: gc_init succeeds");
+    gc_attach_dsb(&gc, &dsb_mgr, &gc_open);
+
+    victim = dsb_alloc_open(&dsb_mgr);
+    TEST_ASSERT(victim != NULL, "gc-mt-dsb: victim DSB allocation succeeds");
+    if (victim) {
+        for (u32 i = 0; i < victim->member_count; i++) {
+            struct ftl_dsb_member *member = &victim->members[i];
+            union ppn ppn;
+
+            victim_blocks[i] = member->block;
+            memset(page_buf, (int)(0x81 + i), sizeof(page_buf));
+            memset(spare, 0xFF, sizeof(spare));
+            ret = hal_nand_program_sync(&hal_ctx,
+                                        member->channel, member->chip,
+                                        member->die, member->plane,
+                                        member->block->block_id, 0,
+                                        page_buf, spare);
+            TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: seed victim member page succeeds");
+
+            ppn = test_make_ppn(member->channel, member->chip,
+                                member->die, member->plane,
+                                member->block->block_id, 0);
+            ret = taa_insert(&taa, i, ppn);
+            TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: TAA insert succeeds");
+            atomic_store(&member->block->valid_page_count, 1);
+        }
+        atomic_store(&victim->valid_pages, victim->member_count);
+        atomic_store(&victim->invalid_pages,
+                     victim->member_count * (victim->pages_per_member - 1));
+        ret = dsb_close(&dsb_mgr, victim);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: victim DSB close succeeds");
+    }
+
+    ret = gc_run_mt(&gc, &block_mgr, &taa, &hal_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: gc_run_mt succeeds");
+    TEST_ASSERT(victim && victim->state == FTL_DSB_FREE,
+                "gc-mt-dsb: victim DSB returns to free list");
+    TEST_ASSERT(gc_open != NULL, "gc-mt-dsb: destination DSB remains open");
+    if (gc_open) {
+        TEST_ASSERT(atomic_load(&gc_open->valid_pages) == 4,
+                    "gc-mt-dsb: destination DSB tracks moved pages");
+    }
+
+    for (u32 lba = 0; lba < 4; lba++) {
+        union ppn ppn;
+        struct block_desc *block;
+
+        ret = taa_lookup(&taa, lba, &ppn);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: relocated LBA remains mapped");
+        TEST_ASSERT(victim_blocks[lba] &&
+                    ppn.bits.block != victim_blocks[lba]->block_id,
+                    "gc-mt-dsb: relocated LBA leaves victim block");
+        block = block_find_by_coords(&block_mgr, ppn.bits.channel,
+                                     ppn.bits.chip, ppn.bits.die,
+                                     ppn.bits.plane, ppn.bits.block);
+        TEST_ASSERT(block != NULL && block->dsb_id != 0,
+                    "gc-mt-dsb: relocated page lands on DSB block");
+        memset(read_buf, 0, sizeof(read_buf));
+        memset(spare, 0, sizeof(spare));
+        ret = hal_nand_read_sync(&hal_ctx, ppn.bits.channel, ppn.bits.chip,
+                                 ppn.bits.die, ppn.bits.plane,
+                                 ppn.bits.block, ppn.bits.page,
+                                 read_buf, spare);
+        TEST_ASSERT(ret == HFSSS_OK, "gc-mt-dsb: relocated page reads back");
+        memset(page_buf, (int)(0x81 + lba), sizeof(page_buf));
+        TEST_ASSERT(memcmp(read_buf, page_buf, sizeof(read_buf)) == 0,
+                    "gc-mt-dsb: relocated data matches source");
+    }
+
+    for (u32 i = 0; i < 4; i++) {
+        TEST_ASSERT(victim_blocks[i] &&
+                    victim_blocks[i]->state == FTL_BLOCK_FREE,
+                    "gc-mt-dsb: erased victim member block returns free");
+    }
+
+    u64 gc_count = 0, moved_pages = 0, reclaimed_blocks = 0, gc_write_pages = 0;
+    gc_get_stats(&gc, &gc_count, &moved_pages, &reclaimed_blocks,
+                 &gc_write_pages);
+    TEST_ASSERT(gc_count == 1, "gc-mt-dsb: gc_count increments");
+    TEST_ASSERT(moved_pages == 4, "gc-mt-dsb: moved_pages counts live pages");
+    TEST_ASSERT(reclaimed_blocks == 4,
+                "gc-mt-dsb: reclaimed_blocks counts DSB member blocks");
+    TEST_ASSERT(gc_write_pages == 4,
+                "gc-mt-dsb: gc_write_pages counts relocated writes");
+
+    gc_cleanup(&gc);
+    taa_cleanup(&taa);
+    dsb_mgr_cleanup(&dsb_mgr);
+    block_mgr_cleanup(&block_mgr);
+    hal_cleanup(&hal_ctx);
+    hal_nand_dev_cleanup(&nand_dev);
+    media_cleanup(&media_ctx);
+}
+
+static void test_error_direct_paths(void)
+{
+    struct error_ctx err;
+    int ret;
+
+    printf("\n=== Error Direct Path Tests ===\n");
+
+    TEST_ASSERT(error_init(NULL) == HFSSS_ERR_INVAL,
+                "error_init rejects NULL ctx");
+    ret = error_init(&err);
+    TEST_ASSERT(ret == HFSSS_OK, "error_init succeeds");
+    TEST_ASSERT(err.read_retry_count == 0, "error retry count starts at zero");
+    TEST_ASSERT(err.write_verify_failure == 0,
+                "error write verify failure count starts at zero");
+
+    TEST_ASSERT(error_read_retry_attempt(NULL) == HFSSS_ERR_INVAL,
+                "read retry attempt rejects NULL ctx");
+    TEST_ASSERT(error_read_retry_success(NULL) == HFSSS_ERR_INVAL,
+                "read retry success rejects NULL ctx");
+    TEST_ASSERT(error_write_verify_attempt(NULL) == HFSSS_ERR_INVAL,
+                "write verify attempt rejects NULL ctx");
+    TEST_ASSERT(error_write_verify_failure(NULL) == HFSSS_ERR_INVAL,
+                "write verify failure rejects NULL ctx");
+
+    TEST_ASSERT(error_read_retry_attempt(&err) == HFSSS_OK,
+                "read retry attempt increments");
+    TEST_ASSERT(error_read_retry_success(&err) == HFSSS_OK,
+                "read retry success increments");
+    TEST_ASSERT(error_write_verify_attempt(&err) == HFSSS_OK,
+                "write verify attempt increments");
+    TEST_ASSERT(error_write_verify_failure(&err) == HFSSS_OK,
+                "write verify failure increments");
+    TEST_ASSERT(err.read_retry_count == 1, "read retry attempt count tracked");
+    TEST_ASSERT(err.read_retry_success == 1, "read retry success count tracked");
+    TEST_ASSERT(err.write_verify_count == 1, "write verify count tracked");
+    TEST_ASSERT(err.write_verify_failure == 1,
+                "write verify failure count tracked");
+
+    error_cleanup(NULL);
+    error_cleanup(&err);
+    TEST_ASSERT(err.read_retry_count == 0, "error_cleanup clears retry count");
+    TEST_ASSERT(err.write_verify_failure == 0,
+                "error_cleanup clears write verify failures");
 }
 
 /* FTL Tests */
@@ -865,6 +1366,148 @@ static int test_ftl(void)
     return tests_failed > 0 ? TEST_FAIL : TEST_PASS;
 }
 
+static void test_ftl_dsb_write_placement_and_accounting(void)
+{
+    struct media_config media_config;
+    struct media_ctx media_ctx;
+    struct hal_nand_dev nand_dev;
+    struct hal_ctx hal_ctx;
+    struct ftl_config ftl_config;
+    struct ftl_ctx ftl_ctx;
+    u8 write_data[4096];
+    u8 read_data[4096];
+    u64 dsb_id = 0;
+    struct ftl_data_superblock *dsb = NULL;
+    bool seen[FTL_DSB_MAX_MEMBERS] = { false };
+    int ret;
+
+    printf("\n=== FTL DSB write placement and accounting ===\n");
+
+    memset(&media_config, 0, sizeof(media_config));
+    media_config.channel_count = 2;
+    media_config.chips_per_channel = 1;
+    media_config.dies_per_chip = 2;
+    media_config.planes_per_die = 2;
+    media_config.blocks_per_plane = 4;
+    media_config.pages_per_block = 8;
+    media_config.page_size = 4096;
+    media_config.spare_size = 128;
+
+    ret = media_init(&media_ctx, &media_config);
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: media_init succeeds");
+    ret = hal_nand_dev_init(&nand_dev, media_config.channel_count,
+                            media_config.chips_per_channel,
+                            media_config.dies_per_chip,
+                            media_config.planes_per_die,
+                            media_config.blocks_per_plane,
+                            media_config.pages_per_block,
+                            media_config.page_size,
+                            media_config.spare_size,
+                            &media_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: hal_nand_dev_init succeeds");
+    ret = hal_init(&hal_ctx, &nand_dev);
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: hal_init succeeds");
+
+    memset(&ftl_config, 0, sizeof(ftl_config));
+    ftl_config.total_lbas = 128;
+    ftl_config.page_size = media_config.page_size;
+    ftl_config.pages_per_block = media_config.pages_per_block;
+    ftl_config.blocks_per_plane = media_config.blocks_per_plane;
+    ftl_config.planes_per_die = media_config.planes_per_die;
+    ftl_config.dies_per_chip = media_config.dies_per_chip;
+    ftl_config.chips_per_channel = media_config.chips_per_channel;
+    ftl_config.channel_count = media_config.channel_count;
+    ftl_config.op_ratio = 10;
+    ftl_config.gc_policy = GC_POLICY_GREEDY;
+    ftl_config.gc_threshold = 2;
+    ftl_config.gc_hiwater = 4;
+    ftl_config.gc_lowater = 1;
+
+    ret = ftl_init(&ftl_ctx, &ftl_config, &hal_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: ftl_init succeeds");
+    TEST_ASSERT(ftl_ctx.dsb_mgr.target_width == 8,
+                "dsb-ftl: target width follows backend lanes");
+
+    for (u64 lba = 0; lba < 8; lba++) {
+        memset(write_data, (int)(0x30 + lba), sizeof(write_data));
+        ret = ftl_write(&ftl_ctx, lba, sizeof(write_data), write_data);
+        TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: sequential write succeeds");
+    }
+
+    for (u64 lba = 0; lba < 8; lba++) {
+        union ppn ppn;
+        struct block_desc *block;
+
+        ret = ftl_map_l2p(&ftl_ctx, lba, &ppn);
+        TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: mapped LBA resolves");
+        block = block_find_by_coords(&ftl_ctx.block_mgr,
+                                     ppn.bits.channel, ppn.bits.chip,
+                                     ppn.bits.die, ppn.bits.plane,
+                                     ppn.bits.block);
+        TEST_ASSERT(block != NULL, "dsb-ftl: mapped block exists");
+        if (!block) {
+            continue;
+        }
+        TEST_ASSERT(block->dsb_id != 0, "dsb-ftl: write lands on DSB block");
+        if (lba == 0) {
+            dsb_id = block->dsb_id;
+        }
+        TEST_ASSERT(block->dsb_id == dsb_id,
+                    "dsb-ftl: first row uses one DSB");
+        TEST_ASSERT(block->dsb_member < 8,
+                    "dsb-ftl: member index stays in target width");
+        TEST_ASSERT(ppn.bits.page == 0,
+                    "dsb-ftl: first row stays on page zero");
+        TEST_ASSERT(!seen[block->dsb_member],
+                    "dsb-ftl: member receives one row-zero write");
+        seen[block->dsb_member] = true;
+    }
+
+    for (u32 i = 0; i < 8; i++) {
+        TEST_ASSERT(seen[i], "dsb-ftl: every member was used");
+    }
+
+    for (u64 i = 0; i < ftl_ctx.dsb_mgr.group_count; i++) {
+        if (ftl_ctx.dsb_mgr.groups[i].id == dsb_id) {
+            dsb = &ftl_ctx.dsb_mgr.groups[i];
+            break;
+        }
+    }
+    TEST_ASSERT(dsb != NULL, "dsb-ftl: owning DSB can be found");
+    if (dsb) {
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 8,
+                    "dsb-ftl: DSB valid counter tracks first row");
+        TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 0,
+                    "dsb-ftl: DSB invalid counter starts at zero");
+    }
+
+    memset(write_data, 0xAB, sizeof(write_data));
+    ret = ftl_write(&ftl_ctx, 1, sizeof(write_data), write_data);
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: overwrite succeeds");
+    if (dsb) {
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 8,
+                    "dsb-ftl: overwrite keeps valid count stable");
+        TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 1,
+                    "dsb-ftl: overwrite increments invalid count");
+    }
+
+    ret = ftl_trim(&ftl_ctx, 2, sizeof(write_data));
+    TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: trim succeeds");
+    if (dsb) {
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 7,
+                    "dsb-ftl: trim decrements valid count");
+        TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 2,
+                    "dsb-ftl: trim increments invalid count");
+    }
+    ret = ftl_read(&ftl_ctx, 2, sizeof(read_data), read_data);
+    TEST_ASSERT(ret == HFSSS_ERR_NOENT, "dsb-ftl: trimmed LBA is unmapped");
+
+    ftl_cleanup(&ftl_ctx);
+    hal_cleanup(&hal_ctx);
+    hal_nand_dev_cleanup(&nand_dev);
+    media_cleanup(&media_ctx);
+}
+
 /* Main */
 int main(void)
 {
@@ -883,8 +1526,14 @@ int main(void)
     test_block_mark_bad_from_free();
     test_block_state_transition_matrix();
     test_gc_flush_dst_closes_block();
+    test_gc_run_relocates_mapping_ctx_pages();
+    test_gc_run_without_hal_invalidates_victim_mappings();
+    test_gc_run_mt_relocates_taa_pages_without_dsb();
+    test_gc_run_mt_relocates_taa_pages_with_dsb();
+    test_error_direct_paths();
     test_ecc_direct_paths();
     test_wear_level_direct_paths();
+    test_ftl_dsb_write_placement_and_accounting();
 
     printf("\n========================================\n");
     printf("Test Summary\n");

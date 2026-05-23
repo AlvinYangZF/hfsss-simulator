@@ -6,6 +6,9 @@
 #include "ftl/block.h"
 #include "ftl/die_dispatcher.h"
 
+struct ftl_dsb_mgr;
+struct ftl_data_superblock;
+
 /*
  * Optional duty-cycle admission callback. The FTL does not link the
  * controller's det_window directly (that would pull controller into
@@ -75,6 +78,9 @@ struct gc_ctx {
      * behavior when nothing explicitly tags otherwise.
      */
     gc_trigger_t current_trigger;
+
+    struct ftl_dsb_mgr *dsb_mgr;
+    struct ftl_data_superblock **gc_open_dsb;
 };
 
 /* Function Prototypes */
@@ -103,6 +109,8 @@ void gc_flush_dst(struct gc_ctx *ctx, struct block_mgr *block_mgr);
  */
 void gc_attach_admit_cb(struct gc_ctx *ctx,
                         gc_admit_gc_fn fn, void *cb_ctx);
+void gc_attach_dsb(struct gc_ctx *ctx, struct ftl_dsb_mgr *dsb_mgr,
+                   struct ftl_data_superblock **gc_open_dsb);
 
 /* MT-aware GC: uses TAA for valid page lookup instead of global mapping */
 struct taa_ctx;  /* forward declaration */

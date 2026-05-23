@@ -33,25 +33,13 @@
 #define FTL_DISPATCH_SAFETY_WAIT_MS   10
 
 /* Internal helper functions */
-static struct cwb *ftl_get_cwb(struct ftl_ctx *ctx, u32 channel, u32 plane);
-static int ftl_allocate_cwb(struct ftl_ctx *ctx, u32 channel, u32 plane);
 static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data);
 static int ftl_read_page(struct ftl_ctx *ctx, u64 lba, void *data);
-static union ppn ftl_encode_ppn(u32 channel, u32 chip, u32 die, u32 plane, u32 block, u32 page);
 static void ftl_decode_ppn(union ppn ppn, u32 *channel, u32 *chip, u32 *die, u32 *plane, u32 *block, u32 *page);
-
-static union ppn ftl_encode_ppn(u32 channel, u32 chip, u32 die, u32 plane, u32 block, u32 page)
-{
-    union ppn ppn;
-    ppn.raw = 0;
-    ppn.bits.channel = channel;
-    ppn.bits.chip = chip;
-    ppn.bits.die = die;
-    ppn.bits.plane = plane;
-    ppn.bits.block = block;
-    ppn.bits.page = page;
-    return ppn;
-}
+static void ftl_mark_ppn_invalid(struct ftl_ctx *ctx, union ppn ppn);
+static bool ftl_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
+                                 union ppn ppn);
+static int ftl_dsb_gc_run(struct ftl_ctx *ctx);
 
 static void ftl_decode_ppn(union ppn ppn, u32 *channel, u32 *chip, u32 *die, u32 *plane, u32 *block, u32 *page)
 {
@@ -63,104 +51,88 @@ static void ftl_decode_ppn(union ppn ppn, u32 *channel, u32 *chip, u32 *die, u32
     if (page) *page = ppn.bits.page;
 }
 
-static struct cwb *ftl_get_cwb(struct ftl_ctx *ctx, u32 channel, u32 plane)
+static void ftl_mark_ppn_invalid(struct ftl_ctx *ctx, union ppn ppn)
 {
-    u32 idx = channel * ctx->config.planes_per_die + plane;
+    u32 ch, chip, die, plane, block_id;
+    int ret;
 
-    if (idx >= ctx->cwb_count) {
-        return NULL;
+    if (!ctx) {
+        return;
     }
 
-    return &ctx->cwbs[idx];
+    ret = dsb_mark_ppn_invalid(&ctx->dsb_mgr, ppn);
+    if (ret == HFSSS_OK) {
+        return;
+    }
+
+    ftl_decode_ppn(ppn, &ch, &chip, &die, &plane, &block_id, NULL);
+    block_mark_page_invalid(&ctx->block_mgr, ch, chip, die, plane, block_id);
 }
 
-static int ftl_allocate_cwb(struct ftl_ctx *ctx, u32 channel, u32 plane)
+static bool ftl_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
+                                 union ppn ppn)
 {
-    struct cwb *cwb;
-    struct block_desc *block;
+    u32 i;
 
-    cwb = ftl_get_cwb(ctx, channel, plane);
-    if (!cwb) {
-        return HFSSS_ERR_INVAL;
+    if (!dsb) {
+        return false;
     }
 
-    /* If CWB already has an open block and it's not full, use it */
-    if (cwb->block && cwb->block->state == FTL_BLOCK_OPEN &&
-        cwb->current_page < ctx->config.pages_per_block) {
-        return HFSSS_OK;
+    for (i = 0; i < dsb->member_count; i++) {
+        const struct ftl_dsb_member *member = &dsb->members[i];
+        if (!member->active || !member->block) {
+            continue;
+        }
+        if (member->channel == ppn.bits.channel &&
+            member->chip == ppn.bits.chip &&
+            member->die == ppn.bits.die &&
+            member->plane == ppn.bits.plane &&
+            member->block->block_id == ppn.bits.block) {
+            return true;
+        }
     }
 
-    /* If CWB has a block, close it */
-    if (cwb->block) {
-        block_mark_closed(&ctx->block_mgr, cwb->block);
-    }
-
-    /* Allocate a new block */
-    block = block_alloc_for_channel_plane(&ctx->block_mgr, channel, plane);
-    if (!block) {
-        return HFSSS_ERR_NOSPC;
-    }
-
-    /* Initialize CWB */
-    cwb->block = block;
-    cwb->current_page = 0;
-    cwb->last_write_ts = get_time_ns();
-
-    return HFSSS_OK;
+    return false;
 }
 
 static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
 {
-    struct cwb *cwb;
+    struct ftl_dsb_write_target target;
     union ppn ppn;
     union ppn old_ppn;
-    u32 ch, plane;
+    bool had_old;
+    u32 phys_ch;
+    u32 phys_chip;
+    u32 phys_die;
+    u32 phys_plane;
     int ret;
     int write_retry;
     const int max_write_retries = 3;
     u8 *verify_buf = NULL;
 
-    /* Select channel and plane (simple round-robin) */
-    ch = lba % ctx->config.channel_count;
-    plane = (lba / ctx->config.channel_count) % ctx->config.planes_per_die;
+    old_ppn.raw = 0;
+    had_old = mapping_l2p(&ctx->mapping, lba, &old_ppn) == HFSSS_OK;
 
-    /* Get CWB */
-    cwb = ftl_get_cwb(ctx, ch, plane);
-    if (!cwb) {
-        return HFSSS_ERR_INVAL;
-    }
-
-    /* Ensure CWB has a block; if out of space, run GC once and retry. */
-    ret = ftl_allocate_cwb(ctx, ch, plane);
+    ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     if (ret == HFSSS_ERR_NOSPC) {
         ftl_gc_trigger(ctx, GC_TRIGGER_HOST_WRITE);
-        ret = ftl_allocate_cwb(ctx, ch, plane);
+        ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     }
     if (ret != HFSSS_OK) {
         return ret;
     }
 
-    /*
-     * Use the block descriptor's physical coordinates for all NAND I/O and
-     * PPN encoding.  The allocator now prefers the caller's channel/plane
-     * shard, but it may still fall back to a different shard when the local
-     * pool is empty.  Encoding the PPN from the block descriptor keeps L2P
-     * consistent with what GC sees when it scans the victim block.
-     */
-    u32 phys_ch    = cwb->block->channel;
-    u32 phys_chip  = cwb->block->chip;
-    u32 phys_die   = cwb->block->die;
-    u32 phys_plane = cwb->block->plane;
-
-    /* Encode PPN */
-    ppn = ftl_encode_ppn(phys_ch, phys_chip, phys_die, phys_plane,
-                          cwb->block->block_id, cwb->current_page);
+    phys_ch    = target.block->channel;
+    phys_chip  = target.block->chip;
+    phys_die   = target.block->die;
+    phys_plane = target.block->plane;
+    ppn = target.ppn;
 
     /* Write with retry logic */
     for (write_retry = 0; write_retry < max_write_retries; write_retry++) {
         /* Write through HAL */
         ret = hal_nand_program_sync(ctx->hal, phys_ch, phys_chip, phys_die, phys_plane,
-                                     cwb->block->block_id, cwb->current_page, data, NULL);
+                                     target.block->block_id, target.page, data, NULL);
 
         if (ret != HFSSS_OK) {
             ctx->error.write_error_count++;
@@ -172,7 +144,7 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
         verify_buf = (u8 *)malloc(ctx->config.page_size);
         if (verify_buf) {
             ret = hal_nand_read_sync(ctx->hal, phys_ch, phys_chip, phys_die, phys_plane,
-                                      cwb->block->block_id, cwb->current_page, verify_buf, NULL);
+                                      target.block->block_id, target.page, verify_buf, NULL);
             if (ret == HFSSS_OK && memcmp(data, verify_buf, ctx->config.page_size) == 0) {
                 free(verify_buf);
                 verify_buf = NULL;
@@ -187,52 +159,37 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
     }
 
     if (ret != HFSSS_OK) {
-        /* Abandon the failed CWB block.  An IO error indicates a worn-out
-         * block that must never be reused; mark it BAD so it is permanently
-         * retired.  Other failures close the block normally so GC can still
-         * reclaim it later. */
-        if (cwb->block) {
+        if (target.block) {
             if (ret == HFSSS_ERR_IO) {
-                block_mark_bad(&ctx->block_mgr, cwb->block);
+                block_mark_bad(&ctx->block_mgr, target.block);
             } else {
-                block_mark_closed(&ctx->block_mgr, cwb->block);
+                block_mark_closed(&ctx->block_mgr, target.block);
             }
-            cwb->block = NULL;
-            cwb->current_page = 0;
         }
+        dsb_abort_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
         return ret;
     }
 
     /* Update L2P mapping */
-    mapping_update(&ctx->mapping, lba, ppn, &old_ppn);
+    ret = mapping_update(&ctx->mapping, lba, ppn, NULL);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
 
-    /* If there was an old mapping, mark the superseded page as invalid. */
-    if (old_ppn.raw != 0) {
-        u32 old_ch, old_chip, old_die, old_plane, old_block, old_page;
-        ftl_decode_ppn(old_ppn, &old_ch, &old_chip, &old_die, &old_plane, &old_block, &old_page);
-        block_mark_page_invalid(&ctx->block_mgr,
-                                 old_ch, old_chip, old_die, old_plane, old_block);
+    ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+
+    if (had_old) {
+        ftl_mark_ppn_invalid(ctx, old_ppn);
     }
 
     /* Append write operation to superblock journal */
     sb_journal_append(&ctx->sb, JRNL_OP_WRITE, lba, ppn.raw);
 
-    /* Update CWB */
-    cwb->current_page++;
-    cwb->last_write_ts = get_time_ns();
-    atomic_fetch_add_explicit(&cwb->block->valid_page_count, 1,
-                              memory_order_relaxed);
-    cwb->block->last_write_ts = get_time_ns();
-
     /* Track host write pages for WAF */
     ctx->stats.host_write_pages++;
-
-    /* Check if block is full */
-    if (cwb->current_page >= ctx->config.pages_per_block) {
-        block_mark_closed(&ctx->block_mgr, cwb->block);
-        cwb->block = NULL;
-        cwb->current_page = 0;
-    }
 
     /* Check if GC should be triggered */
     u64 free_blocks = block_get_free_count(&ctx->block_mgr);
@@ -254,7 +211,6 @@ static int ftl_read_page(struct ftl_ctx *ctx, u64 lba, void *data)
     u32 ch, chip, die, plane, block, page;
     int ret;
     int retry_count;
-    const int voltage_offsets[] = READ_RETRY_VOLTAGE_OFFSETS;
     const int max_retries = READ_RETRY_MAX_ATTEMPTS;
 
     /* Look up L2P mapping */
@@ -444,6 +400,7 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         mutex_cleanup(&ctx->lock);
         return ret;
     }
+    gc_attach_dsb(&ctx->gc, &ctx->dsb_mgr, &ctx->gc_open_dsb);
 
     /* Initialize other components */
     ret = wear_level_init(&ctx->wl);
@@ -634,9 +591,7 @@ int ftl_trim(struct ftl_ctx *ctx, u64 lba, u32 len)
     for (i = 0; i < pages; i++) {
         union ppn ppn;
         if (mapping_l2p(&ctx->mapping, lba + i, &ppn) == HFSSS_OK) {
-            u32 ch, chip, die, plane, block_id, page;
-            ftl_decode_ppn(ppn, &ch, &chip, &die, &plane, &block_id, &page);
-            block_mark_page_invalid(&ctx->block_mgr, ch, chip, die, plane, block_id);
+            ftl_mark_ppn_invalid(ctx, ppn);
         }
         ret = mapping_remove(&ctx->mapping, lba + i);
         /* Ignore error - page may not be mapped */
@@ -670,6 +625,15 @@ int ftl_flush(struct ftl_ctx *ctx)
             cwb->block = NULL;
             cwb->current_page = 0;
         }
+    }
+
+    if (ctx->host_open_dsb && ctx->host_open_dsb->state == FTL_DSB_OPEN) {
+        dsb_close(&ctx->dsb_mgr, ctx->host_open_dsb);
+        ctx->host_open_dsb = NULL;
+    }
+    if (ctx->gc_open_dsb && ctx->gc_open_dsb->state == FTL_DSB_OPEN) {
+        dsb_close(&ctx->dsb_mgr, ctx->gc_open_dsb);
+        ctx->gc_open_dsb = NULL;
     }
 
     /* Close the persistent GC destination block if open. */
@@ -752,6 +716,162 @@ int ftl_checkpoint(struct ftl_ctx *ctx)
     return sb_checkpoint_write(&ctx->sb, &ctx->mapping);
 }
 
+static int ftl_dsb_gc_run(struct ftl_ctx *ctx)
+{
+    struct ftl_data_superblock *victim;
+    u8 *page_buf = NULL;
+    u64 moved = 0;
+    u64 reclaimed = 0;
+    int ret = HFSSS_OK;
+
+    if (!ctx || !ctx->initialized) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    mutex_lock(&ctx->gc.lock, 0);
+    if (ctx->gc.running) {
+        mutex_unlock(&ctx->gc.lock);
+        return HFSSS_ERR_BUSY;
+    }
+    ctx->gc.running = true;
+    mutex_unlock(&ctx->gc.lock);
+
+    victim = dsb_find_victim(&ctx->dsb_mgr, ctx->gc.policy);
+    if (!victim) {
+        ret = HFSSS_ERR_NOENT;
+        goto out_stats;
+    }
+
+    ret = dsb_mark_gc(&ctx->dsb_mgr, victim);
+    if (ret != HFSSS_OK) {
+        goto out_stats;
+    }
+
+    if (ctx->hal && ctx->hal->nand) {
+        u32 page_size = ctx->hal->nand->page_size;
+
+        page_buf = (u8 *)malloc(page_size);
+        if (!page_buf) {
+            dsb_unmark_gc(&ctx->dsb_mgr, victim);
+            ret = HFSSS_ERR_NOMEM;
+            goto out_stats;
+        }
+
+        for (u64 lba = 0; lba < ctx->mapping.l2p_size; lba++) {
+            struct ftl_dsb_write_target target;
+            union ppn src_ppn;
+            u8 spare_buf[64];
+
+            if (mapping_l2p(&ctx->mapping, lba, &src_ppn) != HFSSS_OK) {
+                continue;
+            }
+            if (!ftl_dsb_contains_ppn(victim, src_ppn)) {
+                continue;
+            }
+
+            memset(spare_buf, 0xFF, sizeof(spare_buf));
+            ret = hal_nand_read_sync(ctx->hal,
+                                     src_ppn.bits.channel,
+                                     src_ppn.bits.chip,
+                                     src_ppn.bits.die,
+                                     src_ppn.bits.plane,
+                                     src_ppn.bits.block,
+                                     src_ppn.bits.page,
+                                     page_buf, spare_buf);
+            if (ret != HFSSS_OK) {
+                mapping_remove(&ctx->mapping, lba);
+                dsb_mark_ppn_invalid(&ctx->dsb_mgr, src_ppn);
+                continue;
+            }
+
+            ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->gc_open_dsb,
+                                    &target);
+            if (ret != HFSSS_OK) {
+                free(page_buf);
+                dsb_unmark_gc(&ctx->dsb_mgr, victim);
+                goto out_stats;
+            }
+
+            ret = hal_nand_program_sync(ctx->hal,
+                                        target.ppn.bits.channel,
+                                        target.ppn.bits.chip,
+                                        target.ppn.bits.die,
+                                        target.ppn.bits.plane,
+                                        target.ppn.bits.block,
+                                        target.ppn.bits.page,
+                                        page_buf, spare_buf);
+            if (ret != HFSSS_OK) {
+                if (ret == HFSSS_ERR_IO) {
+                    block_mark_bad(&ctx->block_mgr, target.block);
+                } else {
+                    block_mark_closed(&ctx->block_mgr, target.block);
+                }
+                dsb_abort_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
+                mapping_remove(&ctx->mapping, lba);
+                dsb_mark_ppn_invalid(&ctx->dsb_mgr, src_ppn);
+                continue;
+            }
+
+            ret = mapping_update(&ctx->mapping, lba, target.ppn, NULL);
+            if (ret != HFSSS_OK) {
+                dsb_abort_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
+                free(page_buf);
+                dsb_unmark_gc(&ctx->dsb_mgr, victim);
+                goto out_stats;
+            }
+
+            ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->gc_open_dsb,
+                                   &target);
+            if (ret != HFSSS_OK) {
+                free(page_buf);
+                dsb_unmark_gc(&ctx->dsb_mgr, victim);
+                goto out_stats;
+            }
+            dsb_mark_ppn_invalid(&ctx->dsb_mgr, src_ppn);
+            moved++;
+        }
+
+        free(page_buf);
+    }
+
+    if (ctx->hal) {
+        for (u32 i = 0; i < victim->member_count; i++) {
+            struct ftl_dsb_member *member = &victim->members[i];
+
+            if (!member->active || !member->block) {
+                continue;
+            }
+
+            ret = hal_nand_erase_sync(ctx->hal,
+                                      member->channel,
+                                      member->chip,
+                                      member->die,
+                                      member->plane,
+                                      member->block->block_id);
+            if (ret != HFSSS_OK) {
+                block_mark_bad(&ctx->block_mgr, member->block);
+                continue;
+            }
+            reclaimed++;
+        }
+    }
+
+    ret = dsb_free(&ctx->dsb_mgr, victim);
+
+out_stats:
+    mutex_lock(&ctx->gc.lock, 0);
+    if (ret == HFSSS_OK || moved > 0 || reclaimed > 0) {
+        ctx->gc.gc_count++;
+        ctx->gc.moved_pages += moved;
+        ctx->gc.reclaimed_blocks += reclaimed;
+        ctx->gc.gc_write_pages += moved;
+    }
+    ctx->gc.running = false;
+    mutex_unlock(&ctx->gc.lock);
+
+    return ret;
+}
+
 int ftl_gc_trigger(struct ftl_ctx *ctx, gc_trigger_t trigger)
 {
     if (!ctx || !ctx->initialized) {
@@ -759,6 +879,9 @@ int ftl_gc_trigger(struct ftl_ctx *ctx, gc_trigger_t trigger)
     }
 
     gc_set_trigger(&ctx->gc, trigger);
+    if (ctx->dsb_mgr.enabled) {
+        return ftl_dsb_gc_run(ctx);
+    }
     return gc_run(&ctx->gc, &ctx->block_mgr, &ctx->mapping, ctx->hal);
 }
 
@@ -856,10 +979,14 @@ int ftl_read_page_mt(struct ftl_ctx *ctx, struct taa_ctx *taa,
 int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                          u64 lba, const void *data, die_priority_t prio)
 {
-    struct cwb *cwb;
+    struct ftl_dsb_write_target target;
     union ppn ppn;
     union ppn old_ppn;
-    u32 ch, plane;
+    bool had_old;
+    u32 phys_ch;
+    u32 phys_chip;
+    u32 phys_die;
+    u32 phys_plane;
     int ret;
     int write_retry;
 
@@ -869,48 +996,25 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
         return HFSSS_ERR_INVAL;
     }
 
-    /* Select channel and plane (simple round-robin) */
-    ch = lba % ctx->config.channel_count;
-    plane = (lba / ctx->config.channel_count) % ctx->config.planes_per_die;
+    old_ppn.raw = 0;
+    had_old = taa_lookup(taa, lba, &old_ppn) == HFSSS_OK;
 
-    /* Get CWB */
-    cwb = ftl_get_cwb(ctx, ch, plane);
-    if (!cwb) {
-        IO_ERR_TRACE("L=ftl_write_page_mt site=no-cwb lba=%llu ch=%u plane=%u rc=%d",
-                     (unsigned long long)lba, ch, plane, HFSSS_ERR_INVAL);
-        return HFSSS_ERR_INVAL;
-    }
-
-    /*
-     * Lock this CWB for the whole body. Multiple FTL worker threads may
-     * execute ftl_write_page_mt concurrently with LBAs that hash to the
-     * same (channel, plane). Without this lock the block-pointer / current
-     * page fields race and produce a NULL-deref on cwb->block.
-     */
-    pthread_mutex_lock(&cwb->lock);
-
-    /* Ensure CWB has a block; if out of space, run GC once and retry. */
-    ret = ftl_allocate_cwb(ctx, ch, plane);
+    ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     if (ret == HFSSS_ERR_NOSPC) {
         ftl_gc_trigger(ctx, GC_TRIGGER_HOST_WRITE);
-        ret = ftl_allocate_cwb(ctx, ch, plane);
+        ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     }
     if (ret != HFSSS_OK) {
-        IO_ERR_TRACE("L=ftl_write_page_mt site=allocate-cwb lba=%llu ch=%u plane=%u rc=%d",
-                     (unsigned long long)lba, ch, plane, ret);
-        pthread_mutex_unlock(&cwb->lock);
+        IO_ERR_TRACE("L=ftl_write_page_mt site=reserve-dsb lba=%llu rc=%d",
+                     (unsigned long long)lba, ret);
         return ret;
     }
 
-    /* Use the block descriptor's physical coordinates */
-    u32 phys_ch    = cwb->block->channel;
-    u32 phys_chip  = cwb->block->chip;
-    u32 phys_die   = cwb->block->die;
-    u32 phys_plane = cwb->block->plane;
-
-    /* Encode PPN */
-    ppn = ftl_encode_ppn(phys_ch, phys_chip, phys_die, phys_plane,
-                          cwb->block->block_id, cwb->current_page);
+    phys_ch    = target.block->channel;
+    phys_chip  = target.block->chip;
+    phys_die   = target.block->die;
+    phys_plane = target.block->plane;
+    ppn = target.ppn;
 
 #ifdef HFSSS_DEBUG_TRACE
     TRACE_EMIT(TRACE_POINT_T3_PPN_DONE, (uint32_t)IO_OP_WRITE, lba,
@@ -934,8 +1038,8 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
 #endif
         ret = hal_nand_program_sync(ctx->hal, phys_ch, phys_chip,
                                      phys_die, phys_plane,
-                                     cwb->block->block_id,
-                                     cwb->current_page, data, NULL);
+                                     target.block->block_id,
+                                     target.page, data, NULL);
 
         if (ret == HFSSS_OK) {
             break;
@@ -952,7 +1056,6 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                                               phys_ch, phys_chip, phys_die,
                                               prio, FTL_DISPATCH_SAFETY_WAIT_MS);
             if (rc_wait == HFSSS_ERR_SHUTDOWN) {
-                pthread_mutex_unlock(&cwb->lock);
                 return HFSSS_ERR_SHUTDOWN;
             }
         }
@@ -965,56 +1068,42 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                                                       : "mark-closed";
         IO_ERR_TRACE("L=ftl_write_page_mt site=hal-prog-final lba=%llu ppn=0x%016llx rc=%d action=%s",
                      (unsigned long long)lba, (unsigned long long)ppn.raw, ret, action);
-        if (cwb->block) {
+        if (target.block) {
             if (ret == HFSSS_ERR_IO) {
-                block_mark_bad(&ctx->block_mgr, cwb->block);
-                cwb->block = NULL;
-                cwb->current_page = 0;
+                block_mark_bad(&ctx->block_mgr, target.block);
             } else if (ret == HFSSS_ERR_BUSY || ret == HFSSS_ERR_AGAIN) {
-                /* Transient die contention. The block is fine and the page
-                 * was never programmed, so leave cwb->block / current_page
-                 * untouched — the next write to this CWB retries the same
-                 * (block, page) instead of burning a fresh block. */
+                ;
             } else {
-                block_mark_closed(&ctx->block_mgr, cwb->block);
-                cwb->block = NULL;
-                cwb->current_page = 0;
+                block_mark_closed(&ctx->block_mgr, target.block);
             }
         }
-        pthread_mutex_unlock(&cwb->lock);
+        if (ret != HFSSS_ERR_BUSY && ret != HFSSS_ERR_AGAIN) {
+            dsb_abort_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        }
         return ret;
     }
 
     /* Update L2P mapping via TAA (shard-locked, not global lock) */
-    old_ppn.raw = 0;
-    taa_update(taa, lba, ppn, &old_ppn);
-
-    /* If there was an old mapping, mark the superseded page as invalid */
-    if (old_ppn.raw != 0) {
-        u32 old_ch, old_chip, old_die, old_plane, old_block, old_page;
-        ftl_decode_ppn(old_ppn, &old_ch, &old_chip, &old_die,
-                        &old_plane, &old_block, &old_page);
-        block_mark_page_invalid(&ctx->block_mgr,
-                                 old_ch, old_chip, old_die,
-                                 old_plane, old_block);
+    ret = taa_update(taa, lba, ppn, NULL);
+    if (ret != HFSSS_OK) {
+        IO_ERR_TRACE("L=ftl_write_page_mt site=taa-update lba=%llu rc=%d",
+                     (unsigned long long)lba, ret);
+        return ret;
     }
 
-    /* Update CWB */
-    cwb->current_page++;
-    cwb->last_write_ts = get_time_ns();
-    atomic_fetch_add_explicit(&cwb->block->valid_page_count, 1,
-                              memory_order_relaxed);
-    cwb->block->last_write_ts = get_time_ns();
+    ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    if (ret != HFSSS_OK) {
+        IO_ERR_TRACE("L=ftl_write_page_mt site=commit-dsb lba=%llu rc=%d",
+                     (unsigned long long)lba, ret);
+        return ret;
+    }
+
+    if (had_old) {
+        ftl_mark_ppn_invalid(ctx, old_ppn);
+    }
 
     /* Track host write pages for WAF */
     ctx->stats.host_write_pages++;
-
-    /* Check if block is full */
-    if (cwb->current_page >= ctx->config.pages_per_block) {
-        block_mark_closed(&ctx->block_mgr, cwb->block);
-        cwb->block = NULL;
-        cwb->current_page = 0;
-    }
 
     /* Signal GC thread if needed (don't run GC inline — let the
      * dedicated GC thread handle it via gc_run_mt with TAA) */
@@ -1035,7 +1124,6 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
         }
     }
 
-    pthread_mutex_unlock(&cwb->lock);
     return HFSSS_OK;
 }
 
@@ -1062,10 +1150,7 @@ int ftl_trim_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
     /* Look up via TAA to find current physical page */
     ret = taa_lookup(taa, lba, &ppn);
     if (ret == HFSSS_OK) {
-        u32 ch, chip, die, plane, block_id, page;
-        ftl_decode_ppn(ppn, &ch, &chip, &die, &plane, &block_id, &page);
-        block_mark_page_invalid(&ctx->block_mgr, ch, chip, die,
-                                 plane, block_id);
+        ftl_mark_ppn_invalid(ctx, ppn);
     }
 
     /* Remove mapping via TAA */

@@ -605,6 +605,93 @@ static int test_cmd_state_machine(void)
     };
     struct nand_die_cmd_state snap;
 
+    nand_cmd_state_init(NULL);
+    nand_cmd_state_reset(NULL);
+    nand_cmd_state_begin(NULL, NAND_OP_READ, &target, 100);
+    nand_cmd_state_begin(&snap, NAND_OP_READ, NULL, 100);
+    nand_cmd_state_advance_phase(NULL, CMD_PHASE_COMPLETE, DIE_IDLE);
+    nand_cmd_state_snapshot(NULL, &snap);
+    nand_cmd_state_snapshot(&snap, NULL);
+    nand_cmd_state_abort(NULL, HFSSS_ERR_IO);
+
+    struct nand_die_cmd_state direct;
+    struct nand_die_cmd_state direct_snap;
+    nand_cmd_state_init(&direct);
+    TEST_ASSERT(direct.state == DIE_IDLE, "SM-edge: direct state init sets idle");
+    TEST_ASSERT(direct.phase == CMD_PHASE_NONE,
+                "SM-edge: direct state init clears phase");
+    nand_cmd_state_begin(&direct, NAND_OP_CACHE_READ, &target, 100);
+    TEST_ASSERT(direct.cache_active == true,
+                "SM-edge: cache read starts cache sequence");
+    TEST_ASSERT(direct.cache_seq_count == 1,
+                "SM-edge: first cache read has sequence count one");
+    nand_cmd_state_begin(&direct, NAND_OP_CACHE_READ, &target, 100);
+    TEST_ASSERT(direct.cache_seq_count == 2,
+                "SM-edge: continued cache read increments sequence count");
+    direct.state = DIE_READ_DATA_XFER;
+    nand_cmd_state_begin(&direct, NAND_OP_CACHE_READ_END, &target, 100);
+    TEST_ASSERT(direct.cache_active == false,
+                "SM-edge: cache read end clears active flag");
+    TEST_ASSERT(direct.cache_seq_count == 3,
+                "SM-edge: cache read end keeps sequence count");
+    nand_cmd_state_advance_phase(&direct, CMD_PHASE_ARRAY_BUSY,
+                                 DIE_READ_ARRAY_BUSY);
+    TEST_ASSERT(direct.phase == CMD_PHASE_ARRAY_BUSY,
+                "SM-edge: direct advance updates phase");
+    nand_cmd_state_snapshot(&direct, &direct_snap);
+    TEST_ASSERT(direct_snap.state == DIE_READ_ARRAY_BUSY,
+                "SM-edge: direct snapshot copies state");
+    nand_cmd_state_abort(&direct, HFSSS_ERR_IO);
+    TEST_ASSERT(direct.state == DIE_RESETTING,
+                "SM-edge: direct abort enters reset state");
+    TEST_ASSERT(direct.result_status == HFSSS_ERR_IO,
+                "SM-edge: direct abort records status");
+
+    TEST_ASSERT(nand_cmd_is_legal_in_state(DIE_STATE_COUNT, NAND_OP_READ) == false,
+                "SM-edge: invalid die state is illegal");
+    TEST_ASSERT(nand_cmd_is_legal_in_state(DIE_IDLE, NAND_OP_COUNT) == false,
+                "SM-edge: invalid command opcode is illegal");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_RESETTING, NAND_OP_RESET) ==
+                    DIE_RESETTING,
+                "SM-edge: illegal accept keeps current state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_SUSPENDED_PROG, NAND_OP_READ) ==
+                    DIE_SUSPENDED_PROG,
+                "SM-edge: read during suspended program preserves state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_IDLE, NAND_OP_RESET) ==
+                    DIE_RESETTING,
+                "SM-edge: reset accept enters resetting state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_PROG_ARRAY_BUSY,
+                                              NAND_OP_PROG_SUSPEND) ==
+                    DIE_SUSPENDED_PROG,
+                "SM-edge: program suspend enters suspended program state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_ERASE_ARRAY_BUSY,
+                                              NAND_OP_ERASE_SUSPEND) ==
+                    DIE_SUSPENDED_ERASE,
+                "SM-edge: erase suspend enters suspended erase state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_SUSPENDED_PROG,
+                                              NAND_OP_PROG_RESUME) ==
+                    DIE_PROG_ARRAY_BUSY,
+                "SM-edge: program resume returns to program busy state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_SUSPENDED_ERASE,
+                                              NAND_OP_ERASE_RESUME) ==
+                    DIE_ERASE_ARRAY_BUSY,
+                "SM-edge: erase resume returns to erase busy state");
+    TEST_ASSERT(nand_cmd_next_state_on_accept(DIE_IDLE, NAND_OP_READ_STATUS) ==
+                    DIE_IDLE,
+                "SM-edge: status accept keeps state");
+    TEST_ASSERT(nand_cmd_next_state_on_complete(DIE_PROG_ARRAY_BUSY,
+                                                NAND_OP_PROG) == DIE_IDLE,
+                "SM-edge: program busy completes to idle");
+    TEST_ASSERT(nand_cmd_next_state_on_complete(DIE_ERASE_ARRAY_BUSY,
+                                                NAND_OP_ERASE) == DIE_IDLE,
+                "SM-edge: erase busy completes to idle");
+    TEST_ASSERT(nand_cmd_next_state_on_complete(DIE_RESETTING,
+                                                NAND_OP_RESET) == DIE_IDLE,
+                "SM-edge: reset completes to idle");
+    TEST_ASSERT(nand_cmd_next_state_on_abort(DIE_READ_ARRAY_BUSY) ==
+                    DIE_RESETTING,
+                "SM-edge: abort helper enters resetting state");
+
     /* SM-01: fresh die */
     ret = nand_cmd_engine_snapshot(ctx.nand, &target, &snap);
     TEST_ASSERT(ret == HFSSS_OK, "SM-01: snapshot on fresh die succeeds");

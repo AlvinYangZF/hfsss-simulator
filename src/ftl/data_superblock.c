@@ -113,6 +113,17 @@ static void dsb_clear_member_owner(struct ftl_dsb_member *member)
     member->block->dsb_member = 0;
 }
 
+static void dsb_deactivate_member(struct ftl_dsb_member *member)
+{
+    if (!member) {
+        return;
+    }
+
+    dsb_clear_member_owner(member);
+    member->block = NULL;
+    member->active = false;
+}
+
 static struct ftl_data_superblock *dsb_find_by_id(struct ftl_dsb_mgr *mgr,
                                                   u64 id)
 {
@@ -299,25 +310,215 @@ allocated:
     return dsb;
 }
 
+static bool dsb_can_accept_write(const struct ftl_data_superblock *dsb)
+{
+    return dsb &&
+           dsb->state == FTL_DSB_OPEN &&
+           dsb->data_member_count > 0 &&
+           dsb->write_row < dsb->pages_per_member;
+}
+
+static union ppn dsb_member_ppn(const struct ftl_dsb_member *member, u32 page)
+{
+    union ppn ppn;
+
+    ppn.raw = 0;
+    if (!member || !member->block) {
+        return ppn;
+    }
+
+    ppn.bits.channel = member->channel;
+    ppn.bits.chip = member->chip;
+    ppn.bits.die = member->die;
+    ppn.bits.plane = member->plane;
+    ppn.bits.block = member->block->block_id;
+    ppn.bits.page = page;
+    return ppn;
+}
+
+int dsb_reserve_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_data_superblock **open_dsb,
+                      struct ftl_dsb_write_target *target)
+{
+    if (!mgr || !open_dsb || !target || !mgr->enabled) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    memset(target, 0, sizeof(*target));
+
+    for (;;) {
+        struct ftl_data_superblock *dsb = *open_dsb;
+        struct ftl_dsb_member *member = NULL;
+        u32 member_index;
+        u32 page;
+        u32 attempts;
+
+        if (!dsb_can_accept_write(dsb)) {
+            if (dsb && dsb->state == FTL_DSB_OPEN) {
+                int ret = dsb_close(mgr, dsb);
+                if (ret != HFSSS_OK && ret != HFSSS_ERR_INVAL) {
+                    return ret;
+                }
+                if (*open_dsb == dsb) {
+                    *open_dsb = NULL;
+                }
+            }
+
+            dsb = dsb_alloc_open(mgr);
+            if (!dsb) {
+                return HFSSS_ERR_NOSPC;
+            }
+            *open_dsb = dsb;
+        }
+
+        mutex_lock(&mgr->lock, 0);
+        dsb = *open_dsb;
+        if (!dsb_can_accept_write(dsb)) {
+            mutex_unlock(&mgr->lock);
+            continue;
+        }
+
+        member_index = dsb->write_member;
+        if (member_index >= dsb->data_member_count) {
+            member_index = 0;
+        }
+
+        for (attempts = 0; attempts < dsb->data_member_count; attempts++) {
+            member = &dsb->members[member_index];
+            if (member->active && !member->parity && member->block) {
+                break;
+            }
+            member_index++;
+            if (member_index >= dsb->data_member_count) {
+                member_index = 0;
+            }
+        }
+
+        if (attempts >= dsb->data_member_count || !member ||
+            !member->block) {
+            mutex_unlock(&mgr->lock);
+            return HFSSS_ERR_NOSPC;
+        }
+
+        page = dsb->write_row;
+        target->dsb = dsb;
+        target->block = member->block;
+        target->ppn = dsb_member_ppn(member, page);
+        target->member_index = member_index;
+        target->page = page;
+
+        member_index++;
+        if (member_index >= dsb->data_member_count) {
+            member_index = 0;
+            dsb->write_row++;
+        }
+        dsb->write_member = member_index;
+        target->close_after_commit = dsb->write_row >= dsb->pages_per_member;
+        mutex_unlock(&mgr->lock);
+        return HFSSS_OK;
+    }
+}
+
+int dsb_commit_write(struct ftl_dsb_mgr *mgr,
+                     struct ftl_data_superblock **open_dsb,
+                     const struct ftl_dsb_write_target *target)
+{
+    u64 now;
+    int ret;
+
+    if (!mgr || !open_dsb || !target ||
+        !target->dsb || !target->block || !mgr->enabled) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    now = get_time_ns();
+    atomic_fetch_add_explicit(&target->block->valid_page_count, 1,
+                              memory_order_relaxed);
+    target->block->last_write_ts = now;
+    target->dsb->last_write_ts = now;
+    dsb_count_inc(&target->dsb->valid_pages);
+
+    if (!target->close_after_commit) {
+        return HFSSS_OK;
+    }
+
+    if (target->dsb->state == FTL_DSB_OPEN) {
+        ret = dsb_close(mgr, target->dsb);
+        if (ret != HFSSS_OK && ret != HFSSS_ERR_INVAL) {
+            return ret;
+        }
+    }
+    if (*open_dsb == target->dsb && target->dsb->state != FTL_DSB_OPEN) {
+        *open_dsb = NULL;
+    }
+
+    return HFSSS_OK;
+}
+
+int dsb_abort_write(struct ftl_dsb_mgr *mgr,
+                    struct ftl_data_superblock **open_dsb,
+                    const struct ftl_dsb_write_target *target)
+{
+    struct ftl_data_superblock *dsb;
+    bool has_live_pages;
+
+    if (!mgr || !open_dsb || !target || !target->dsb || !mgr->enabled) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    dsb = target->dsb;
+    mutex_lock(&mgr->lock, 0);
+    if (target->member_index < dsb->member_count &&
+        dsb->members[target->member_index].block == target->block &&
+        target->block &&
+        target->block->state == FTL_BLOCK_BAD) {
+        dsb_deactivate_member(&dsb->members[target->member_index]);
+    }
+    has_live_pages = dsb_count_load(&dsb->valid_pages) > 0;
+    mutex_unlock(&mgr->lock);
+
+    if (*open_dsb == dsb) {
+        *open_dsb = NULL;
+    }
+
+    if (has_live_pages) {
+        if (dsb->state == FTL_DSB_OPEN) {
+            return dsb_close(mgr, dsb);
+        }
+        return HFSSS_OK;
+    }
+
+    return dsb_free(mgr, dsb);
+}
+
 int dsb_close(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
 {
     u32 i;
 
-    if (!mgr || !dsb || dsb->state != FTL_DSB_OPEN) {
+    if (!mgr || !dsb) {
         return HFSSS_ERR_INVAL;
     }
 
-    for (i = 0; i < dsb->member_count; i++) {
-        if (dsb->members[i].active && dsb->members[i].block) {
-            block_mark_closed(mgr->block_mgr, dsb->members[i].block);
-        }
-    }
-
     mutex_lock(&mgr->lock, 0);
+    if (dsb->state == FTL_DSB_CLOSED) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_OK;
+    }
+    if (dsb->state != FTL_DSB_OPEN) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_ERR_INVAL;
+    }
     dsb_list_remove(&mgr->open_list, dsb);
     dsb->state = FTL_DSB_CLOSED;
     dsb_list_add_head(&mgr->closed_list, dsb);
     mutex_unlock(&mgr->lock);
+
+    for (i = 0; i < dsb->member_count; i++) {
+        if (dsb->members[i].active && dsb->members[i].block &&
+            dsb->members[i].block->state == FTL_BLOCK_OPEN) {
+            block_mark_closed(mgr->block_mgr, dsb->members[i].block);
+        }
+    }
 
     return HFSSS_OK;
 }
@@ -326,21 +527,62 @@ int dsb_mark_gc(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
 {
     u32 i;
 
-    if (!mgr || !dsb || dsb->state != FTL_DSB_CLOSED) {
+    if (!mgr || !dsb) {
         return HFSSS_ERR_INVAL;
     }
 
-    for (i = 0; i < dsb->member_count; i++) {
-        if (dsb->members[i].active && dsb->members[i].block) {
-            block_mark_gc(mgr->block_mgr, dsb->members[i].block);
-        }
-    }
-
     mutex_lock(&mgr->lock, 0);
+    if (dsb->state == FTL_DSB_GC) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_OK;
+    }
+    if (dsb->state != FTL_DSB_CLOSED) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_ERR_INVAL;
+    }
     dsb_list_remove(&mgr->closed_list, dsb);
     dsb->state = FTL_DSB_GC;
     dsb_list_add_head(&mgr->gc_list, dsb);
     mutex_unlock(&mgr->lock);
+
+    for (i = 0; i < dsb->member_count; i++) {
+        if (dsb->members[i].active && dsb->members[i].block &&
+            dsb->members[i].block->state == FTL_BLOCK_CLOSED) {
+            block_mark_gc(mgr->block_mgr, dsb->members[i].block);
+        }
+    }
+
+    return HFSSS_OK;
+}
+
+int dsb_unmark_gc(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
+{
+    u32 i;
+
+    if (!mgr || !dsb) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    mutex_lock(&mgr->lock, 0);
+    if (dsb->state == FTL_DSB_CLOSED) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_OK;
+    }
+    if (dsb->state != FTL_DSB_GC) {
+        mutex_unlock(&mgr->lock);
+        return HFSSS_ERR_INVAL;
+    }
+    dsb_list_remove(&mgr->gc_list, dsb);
+    dsb->state = FTL_DSB_CLOSED;
+    dsb_list_add_head(&mgr->closed_list, dsb);
+    mutex_unlock(&mgr->lock);
+
+    for (i = 0; i < dsb->member_count; i++) {
+        if (dsb->members[i].active && dsb->members[i].block &&
+            dsb->members[i].block->state == FTL_BLOCK_GC) {
+            block_unmark_gc(mgr->block_mgr, dsb->members[i].block);
+        }
+    }
 
     return HFSSS_OK;
 }
@@ -359,6 +601,10 @@ int dsb_free(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
 
     for (i = 0; i < dsb->member_count; i++) {
         if (dsb->members[i].active && dsb->members[i].block) {
+            if (dsb->members[i].block->state == FTL_BLOCK_BAD) {
+                dsb_deactivate_member(&dsb->members[i]);
+                continue;
+            }
             dsb_clear_member_owner(&dsb->members[i]);
             block_free(mgr->block_mgr, dsb->members[i].block);
         }

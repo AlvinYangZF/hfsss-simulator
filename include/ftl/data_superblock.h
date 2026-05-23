@@ -53,6 +53,15 @@ struct ftl_data_superblock {
     struct ftl_data_superblock *prev;
 };
 
+struct ftl_dsb_write_target {
+    struct ftl_data_superblock *dsb;
+    struct block_desc *block;
+    union ppn ppn;
+    u32 member_index;
+    u32 page;
+    bool close_after_commit;
+};
+
 struct ftl_dsb_mgr {
     struct ftl_data_superblock *groups;
     u64 group_count;
@@ -78,8 +87,18 @@ int dsb_mgr_init(struct ftl_dsb_mgr *mgr, struct ftl_config *cfg,
                  struct block_mgr *block_mgr);
 void dsb_mgr_cleanup(struct ftl_dsb_mgr *mgr);
 struct ftl_data_superblock *dsb_alloc_open(struct ftl_dsb_mgr *mgr);
+int dsb_reserve_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_data_superblock **open_dsb,
+                      struct ftl_dsb_write_target *target);
+int dsb_commit_write(struct ftl_dsb_mgr *mgr,
+                     struct ftl_data_superblock **open_dsb,
+                     const struct ftl_dsb_write_target *target);
+int dsb_abort_write(struct ftl_dsb_mgr *mgr,
+                    struct ftl_data_superblock **open_dsb,
+                    const struct ftl_dsb_write_target *target);
 int dsb_close(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb);
 int dsb_mark_gc(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb);
+int dsb_unmark_gc(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb);
 int dsb_free(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb);
 struct ftl_data_superblock *dsb_find_victim(struct ftl_dsb_mgr *mgr,
                                             enum gc_policy policy);
