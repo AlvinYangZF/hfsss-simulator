@@ -4,6 +4,8 @@
 #include "media/media.h"
 
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void make_config(struct media_config *mcfg, struct ftl_config *fcfg)
@@ -62,6 +64,12 @@ static void test_live_dump_contains_write_and_trim_state(void)
     assert(ftl_dump_live_to_buffer(&ftl, FTL_DUMP_INCLUDE_L2P |
                                          FTL_DUMP_INCLUDE_TRIM,
                                    &buf) == HFSSS_OK);
+    if (getenv("HFSSS_FTL_DUMP_OUT")) {
+        FILE *f = fopen(getenv("HFSSS_FTL_DUMP_OUT"), "wb");
+        assert(f != NULL);
+        assert(fwrite(buf.data, 1, (size_t)buf.len, f) == (size_t)buf.len);
+        fclose(f);
+    }
     assert(ftl_dump_rebuild_from_buffer(&rebuild, buf.data, buf.len) == HFSSS_OK);
     assert(ftl_dump_rebuild_lookup(&rebuild, 10, &ppn) == HFSSS_OK);
     assert(ftl_dump_rebuild_lookup(&rebuild, 11, &ppn) == HFSSS_ERR_NOENT);

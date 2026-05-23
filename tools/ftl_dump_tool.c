@@ -59,34 +59,23 @@ static int write_summary(const char *path,
                          const struct ftl_dump_rebuild_report *report)
 {
     FILE *f;
+    char json[1024];
+    int ret;
 
     if (!path || !report) {
         return HFSSS_ERR_INVAL;
+    }
+
+    ret = ftl_dump_rebuild_report_json(report, json, sizeof(json));
+    if (ret != HFSSS_OK) {
+        return ret;
     }
 
     f = fopen(path, "wb");
     if (!f) {
         return HFSSS_ERR_IO;
     }
-    fprintf(f,
-            "{\n"
-            "  \"l2p_valid\": %llu,\n"
-            "  \"l2p_trimmed\": %llu,\n"
-            "  \"applied_records\": %llu,\n"
-            "  \"skipped_records\": %llu,\n"
-            "  \"p2l_entries\": %llu,\n"
-            "  \"p2l_collisions\": %llu,\n"
-            "  \"p2l_debug_mismatches\": %llu,\n"
-            "  \"crc_failures\": %llu\n"
-            "}\n",
-            (unsigned long long)report->l2p_valid,
-            (unsigned long long)report->l2p_trimmed,
-            (unsigned long long)report->applied_records,
-            (unsigned long long)report->skipped_records,
-            (unsigned long long)report->p2l_entries,
-            (unsigned long long)report->p2l_collisions,
-            (unsigned long long)report->p2l_debug_mismatches,
-            (unsigned long long)report->crc_failures);
+    fputs(json, f);
     fclose(f);
     return HFSSS_OK;
 }

@@ -1,6 +1,7 @@
 #include "ftl/ftl_dump.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 static void test_flat_l2p_dump_round_trip(void)
@@ -168,6 +169,22 @@ static void test_p2l_debug_mismatch_is_reported_not_applied(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_rebuild_report_json_contains_keys(void)
+{
+    struct ftl_dump_rebuild_report report;
+    char json[512];
+
+    memset(&report, 0, sizeof(report));
+    memset(json, 0, sizeof(json));
+    report.l2p_valid = 3;
+    report.p2l_debug_mismatches = 1;
+
+    assert(ftl_dump_rebuild_report_json(&report, json, sizeof(json)) == HFSSS_OK);
+    assert(strstr(json, "\"l2p_valid\"") != NULL);
+    assert(strstr(json, "\"p2l_debug_mismatches\"") != NULL);
+    assert(strstr(json, "\"crc_failures\"") != NULL);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
@@ -177,5 +194,6 @@ int main(void)
     test_sb_journal_mirror_replay();
     test_p2l_rebuild_from_final_l2p();
     test_p2l_debug_mismatch_is_reported_not_applied();
+    test_rebuild_report_json_contains_keys();
     return 0;
 }

@@ -1,6 +1,7 @@
 #include "ftl/ftl_dump.h"
 #include "ftl/ftl.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define FTL_DUMP_MAX_LEGACY_FLAT_L2P_LBAS (1ULL << 20)
@@ -725,6 +726,41 @@ int ftl_dump_rebuild_compare_p2l_debug(
         if (ret != HFSSS_OK || lba != records[i].lba) {
             report->p2l_debug_mismatches++;
         }
+    }
+
+    return HFSSS_OK;
+}
+
+int ftl_dump_rebuild_report_json(const struct ftl_dump_rebuild_report *report,
+                                 char *buf, u64 buf_len)
+{
+    int n;
+
+    if (!report || !buf || buf_len == 0) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    n = snprintf(buf, (size_t)buf_len,
+                 "{\n"
+                 "  \"l2p_valid\": %llu,\n"
+                 "  \"l2p_trimmed\": %llu,\n"
+                 "  \"applied_records\": %llu,\n"
+                 "  \"skipped_records\": %llu,\n"
+                 "  \"p2l_entries\": %llu,\n"
+                 "  \"p2l_collisions\": %llu,\n"
+                 "  \"p2l_debug_mismatches\": %llu,\n"
+                 "  \"crc_failures\": %llu\n"
+                 "}\n",
+                 (unsigned long long)report->l2p_valid,
+                 (unsigned long long)report->l2p_trimmed,
+                 (unsigned long long)report->applied_records,
+                 (unsigned long long)report->skipped_records,
+                 (unsigned long long)report->p2l_entries,
+                 (unsigned long long)report->p2l_collisions,
+                 (unsigned long long)report->p2l_debug_mismatches,
+                 (unsigned long long)report->crc_failures);
+    if (n < 0 || (u64)n >= buf_len) {
+        return HFSSS_ERR_NOSPC;
     }
 
     return HFSSS_OK;

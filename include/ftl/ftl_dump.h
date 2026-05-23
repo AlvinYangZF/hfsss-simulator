@@ -249,6 +249,8 @@ int ftl_dump_rebuild_compare_p2l_debug(
     const struct ftl_dump_p2l_debug_record *records,
     u64 count,
     struct ftl_dump_rebuild_report *report);
+int ftl_dump_rebuild_report_json(const struct ftl_dump_rebuild_report *report,
+                                 char *buf, u64 buf_len);
 int ftl_dump_live_to_buffer(struct ftl_ctx *ctx, u32 flags,
                             struct ftl_dump_buffer *out);
 int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
