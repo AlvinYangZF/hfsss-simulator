@@ -273,26 +273,31 @@ int ftl_map_update(struct ftl_map_ctx *map, u64 lba,
     if (ret != HFSSS_OK)
         return ret;
 
+    mutex_lock(&map->p2l.lock, 0);
     old_raw = atomic_load_explicit(&page->entries[offset].raw,
                                    memory_order_acquire);
     old_state = ftl_map_raw_state(old_raw);
     if (old_state == FTL_MAP_PRESENT && old_ppn_out)
         *old_ppn_out = ftl_map_raw_ppn(old_raw);
 
-    mutex_lock(&map->p2l.lock, 0);
     if (old_state == FTL_MAP_PRESENT)
         (void)ftl_p2l_remove_locked(&map->p2l,
                                     ftl_map_raw_ppn(old_raw).raw);
     ret = ftl_p2l_insert_locked(&map->p2l, new_ppn.raw, lba);
-    mutex_unlock(&map->p2l.lock);
-    if (ret != HFSSS_OK)
+    if (ret != HFSSS_OK) {
+        if (old_state == FTL_MAP_PRESENT)
+            (void)ftl_p2l_insert_locked(&map->p2l,
+                                        ftl_map_raw_ppn(old_raw).raw, lba);
+        mutex_unlock(&map->p2l.lock);
         return ret;
+    }
 
     new_raw = ftl_map_encode(new_ppn, FTL_MAP_PRESENT, old_raw);
     atomic_store_explicit(&page->entries[offset].raw, new_raw,
                           memory_order_release);
     if (old_state != FTL_MAP_PRESENT)
         atomic_fetch_add_explicit(&page->live_count, 1, memory_order_relaxed);
+    mutex_unlock(&map->p2l.lock);
 
     return HFSSS_OK;
 }
@@ -319,17 +324,18 @@ int ftl_map_trim(struct ftl_map_ctx *map, u64 lba,
     if (!page)
         return HFSSS_ERR_NOENT;
 
+    mutex_lock(&map->p2l.lock, 0);
     old_raw = atomic_load_explicit(&page->entries[offset].raw,
                                    memory_order_acquire);
-    if (ftl_map_raw_state(old_raw) != FTL_MAP_PRESENT)
+    if (ftl_map_raw_state(old_raw) != FTL_MAP_PRESENT) {
+        mutex_unlock(&map->p2l.lock);
         return HFSSS_ERR_NOENT;
+    }
 
     if (old_ppn_out)
         *old_ppn_out = ftl_map_raw_ppn(old_raw);
 
-    mutex_lock(&map->p2l.lock, 0);
     (void)ftl_p2l_remove_locked(&map->p2l, ftl_map_raw_ppn(old_raw).raw);
-    mutex_unlock(&map->p2l.lock);
 
     union ppn zero;
     zero.raw = 0;
@@ -337,6 +343,7 @@ int ftl_map_trim(struct ftl_map_ctx *map, u64 lba,
     atomic_store_explicit(&page->entries[offset].raw, new_raw,
                           memory_order_release);
     atomic_fetch_sub_explicit(&page->live_count, 1, memory_order_relaxed);
+    mutex_unlock(&map->p2l.lock);
     return HFSSS_OK;
 }
 
@@ -364,23 +371,27 @@ int ftl_map_update_if_equal(struct ftl_map_ctx *map, u64 lba,
     if (!page)
         return HFSSS_OK;
 
+    mutex_lock(&map->p2l.lock, 0);
     old_raw = atomic_load_explicit(&page->entries[offset].raw,
                                    memory_order_acquire);
     if (ftl_map_raw_state(old_raw) != FTL_MAP_PRESENT ||
         ftl_map_raw_ppn(old_raw).raw != expected_old.raw) {
+        mutex_unlock(&map->p2l.lock);
         return HFSSS_OK;
     }
 
-    mutex_lock(&map->p2l.lock, 0);
     (void)ftl_p2l_remove_locked(&map->p2l, expected_old.raw);
     ret = ftl_p2l_insert_locked(&map->p2l, new_ppn.raw, lba);
-    mutex_unlock(&map->p2l.lock);
-    if (ret != HFSSS_OK)
+    if (ret != HFSSS_OK) {
+        (void)ftl_p2l_insert_locked(&map->p2l, expected_old.raw, lba);
+        mutex_unlock(&map->p2l.lock);
         return ret;
+    }
 
     new_raw = ftl_map_encode(new_ppn, FTL_MAP_PRESENT, old_raw);
     atomic_store_explicit(&page->entries[offset].raw, new_raw,
                           memory_order_release);
+    mutex_unlock(&map->p2l.lock);
     if (updated_out)
         *updated_out = true;
     return HFSSS_OK;

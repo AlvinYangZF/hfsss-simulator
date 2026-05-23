@@ -37,6 +37,7 @@ struct ftl_config {
     u32 gc_threshold;
     u32 gc_hiwater;
     u32 gc_lowater;
+    u32 read_worker_count; /* 0 means default to all non-mutation workers */
 };
 
 /* FTL Statistics */

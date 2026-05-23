@@ -298,7 +298,7 @@ directories:
 	@mkdir -p $(BIN_DIR)
 
 # Common library
-$(BUILD_DIR)/common/%.o: $(SRC_DIR)/common/%.c
+$(BUILD_DIR)/common/%.o: $(SRC_DIR)/common/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -307,7 +307,7 @@ $(LIBHFSSS_COMMON): $(COMMON_OBJS)
 	@ar rcs $@ $(COMMON_OBJS)
 
 # Media library
-$(BUILD_DIR)/media/%.o: $(SRC_DIR)/media/%.c
+$(BUILD_DIR)/media/%.o: $(SRC_DIR)/media/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -316,7 +316,7 @@ $(LIBHFSSS_MEDIA): $(MEDIA_OBJS)
 	@ar rcs $@ $(MEDIA_OBJS)
 
 # HAL library
-$(BUILD_DIR)/hal/%.o: $(SRC_DIR)/hal/%.c
+$(BUILD_DIR)/hal/%.o: $(SRC_DIR)/hal/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -325,7 +325,7 @@ $(LIBHFSSS_HAL): $(HAL_OBJS)
 	@ar rcs $@ $(HAL_OBJS)
 
 # FTL library
-$(BUILD_DIR)/ftl/%.o: $(SRC_DIR)/ftl/%.c
+$(BUILD_DIR)/ftl/%.o: $(SRC_DIR)/ftl/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -334,7 +334,7 @@ $(LIBHFSSS_FTL): $(FTL_OBJS)
 	@ar rcs $@ $(FTL_OBJS)
 
 # Controller library
-$(BUILD_DIR)/controller/%.o: $(SRC_DIR)/controller/%.c
+$(BUILD_DIR)/controller/%.o: $(SRC_DIR)/controller/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -343,7 +343,7 @@ $(LIBHFSSS_CTRL): $(CTRL_OBJS)
 	@ar rcs $@ $(CTRL_OBJS)
 
 # PCIe/NVMe library
-$(BUILD_DIR)/pcie/%.o: $(SRC_DIR)/pcie/%.c
+$(BUILD_DIR)/pcie/%.o: $(SRC_DIR)/pcie/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -352,7 +352,7 @@ $(LIBHFSSS_PCIE): $(PCIE_OBJS)
 	@ar rcs $@ $(PCIE_OBJS)
 
 # SSSIM library
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -361,7 +361,7 @@ $(LIBHFSSS_SSSIM): $(SSSIM_OBJS)
 	@ar rcs $@ $(SSSIM_OBJS)
 
 # Perf validation library
-$(BUILD_DIR)/perf/%.o: $(SRC_DIR)/perf/%.c
+$(BUILD_DIR)/perf/%.o: $(SRC_DIR)/perf/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -703,7 +703,7 @@ $(TEST_LARGE_CAP): $(TEST_DIR)/test_large_capacity.c $(LIBHFSSS_PCIE) $(LIBHFSSS
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
 
 # vhost library objects
-$(BUILD_DIR)/vhost/%.o: $(SRC_DIR)/vhost/%.c
+$(BUILD_DIR)/vhost/%.o: $(SRC_DIR)/vhost/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 

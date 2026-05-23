@@ -16,6 +16,13 @@ pthread_cond_t *ftl_mt_gc_cond_ptr = NULL;
 
 #define FTL_TRIM_SLICE_PAGES 4096U
 
+static int ftl_worker_execute_request(struct ftl_worker *w,
+                                      const struct io_request *req,
+                                      bool allow_trim_preempt);
+static void ftl_worker_complete_request(struct ftl_worker *w,
+                                        const struct io_request *req,
+                                        int rc);
+
 static bool ftl_worker_can_handle(enum ftl_worker_role role,
                                   enum io_opcode opcode)
 {
@@ -35,15 +42,28 @@ static bool ftl_worker_can_handle(enum ftl_worker_role role,
 
 static void ftl_mt_configure_worker_roles(struct ftl_mt_ctx *ctx)
 {
+    u32 requested_read_workers = ctx->ftl.config.read_worker_count;
+
     ctx->mutation_worker_id = 0;
     ctx->read_worker_base = 1;
-    ctx->read_worker_count = FTL_NUM_WORKERS - 1;
+    ctx->read_worker_count = requested_read_workers
+                                  ? requested_read_workers
+                                  : FTL_NUM_WORKERS - 1;
+    if (ctx->read_worker_count > FTL_NUM_WORKERS - 1)
+        ctx->read_worker_count = FTL_NUM_WORKERS - 1;
+    if (ctx->read_worker_count == 0)
+        ctx->read_worker_count = 1;
     atomic_store_explicit(&ctx->next_read_worker, 0, memory_order_relaxed);
 
     for (u32 i = 0; i < FTL_NUM_WORKERS; i++) {
-        ctx->workers[i].role = (i == ctx->mutation_worker_id)
-                                   ? FTL_WORKER_WRITE_TRIM
-                                   : FTL_WORKER_READ;
+        if (i == ctx->mutation_worker_id) {
+            ctx->workers[i].role = FTL_WORKER_WRITE_TRIM;
+        } else if (i >= ctx->read_worker_base &&
+                   i < ctx->read_worker_base + ctx->read_worker_count) {
+            ctx->workers[i].role = FTL_WORKER_READ;
+        } else {
+            ctx->workers[i].role = FTL_WORKER_READ;
+        }
     }
 }
 
@@ -78,11 +98,116 @@ static bool ftl_mt_select_worker(struct ftl_mt_ctx *ctx,
     }
 }
 
+static void ftl_worker_complete_request(struct ftl_worker *w,
+                                        const struct io_request *req,
+                                        int rc)
+{
+    struct io_completion cpl;
+
+    cpl.nbd_handle = req->nbd_handle;
+    cpl.data_offset = req->data_offset;
+    cpl.byte_len = req->byte_len;
+    cpl.status = rc;
+    w->ops_completed++;
+    if (rc != HFSSS_OK)
+        w->ops_failed++;
+
+    while (!io_ring_push(&w->completion_ring, &cpl)) {
+        sched_yield();
+    }
+}
+
+static int ftl_worker_execute_request(struct ftl_worker *w,
+                                      const struct io_request *req,
+                                      bool allow_trim_preempt)
+{
+    int rc = HFSSS_OK;
+
+    if (!ftl_worker_can_handle(w->role, req->opcode)) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    switch (req->opcode) {
+    case IO_OP_READ: {
+        u32 page_size = w->ftl->config.page_size;
+        u32 lba_step = req->lba_stride ? req->lba_stride : 1;
+        u32 data_step = req->data_stride ? req->data_stride : page_size;
+        u8 *ptr = req->data;
+        for (u32 i = 0; i < req->count; i++) {
+            rc = ftl_read_page_mt(w->ftl, w->taa,
+                                  req->lba + (u64)i * lba_step, ptr);
+            if (rc != HFSSS_OK)
+                break;
+            ptr += data_step;
+        }
+        break;
+    }
+    case IO_OP_WRITE: {
+        u32 page_size = w->ftl->config.page_size;
+        u32 lba_step = req->lba_stride ? req->lba_stride : 1;
+        u32 data_step = req->data_stride ? req->data_stride : page_size;
+        const u8 *ptr = req->data;
+        for (u32 i = 0; i < req->count; i++) {
+            rc = ftl_write_page_mt(w->ftl, w->taa,
+                                   req->lba + (u64)i * lba_step, ptr);
+            if (rc != HFSSS_OK)
+                break;
+            ptr += data_step;
+        }
+        break;
+    }
+    case IO_OP_TRIM: {
+        u32 lba_step = req->lba_stride ? req->lba_stride : 1;
+        u32 processed = 0;
+        while (processed < req->count && w->running) {
+            u32 remaining = req->count - processed;
+            u32 slice = remaining > FTL_TRIM_SLICE_PAGES
+                            ? FTL_TRIM_SLICE_PAGES
+                            : remaining;
+            for (u32 i = 0; i < slice; i++) {
+                u32 idx = processed + i;
+                rc = ftl_trim_page_mt(w->ftl, w->taa,
+                                      req->lba + (u64)idx * lba_step);
+                if (rc != HFSSS_OK)
+                    break;
+            }
+            if (rc != HFSSS_OK)
+                break;
+            processed += slice;
+            if (allow_trim_preempt && processed < req->count) {
+                struct io_request queued;
+                if (io_ring_pop(&w->request_ring, &queued)) {
+                    if (queued.opcode == IO_OP_STOP) {
+                        w->running = false;
+                        rc = HFSSS_ERR_SHUTDOWN;
+                        break;
+                    }
+                    int qrc = ftl_worker_execute_request(w, &queued, false);
+                    ftl_worker_complete_request(w, &queued, qrc);
+                } else {
+                    sched_yield();
+                }
+            } else if (processed < req->count) {
+                sched_yield();
+            }
+        }
+        break;
+    }
+    case IO_OP_FLUSH:
+        rc = HFSSS_OK;
+        break;
+    default:
+        rc = HFSSS_ERR_INVAL;
+        break;
+    }
+
+    return rc;
+}
+
 static void *ftl_worker_main(void *arg)
 {
     struct ftl_worker *w = (struct ftl_worker *)arg;
     struct io_request req;
-    struct io_completion cpl;
 
     while (w->running) {
         if (!io_ring_pop(&w->request_ring, &req)) {
@@ -104,79 +229,8 @@ static void *ftl_worker_main(void *arg)
                    (uint64_t)req.count, 0, (uint32_t)w->worker_id);
 #endif
 
-        int rc = HFSSS_OK;
-
-        if (!ftl_worker_can_handle(w->role, req.opcode)) {
-            rc = HFSSS_ERR_INVAL;
-        } else switch (req.opcode) {
-        case IO_OP_READ: {
-            u32 page_size = w->ftl->config.page_size;
-            u32 lba_step = req.lba_stride ? req.lba_stride : 1;
-            u32 data_step = req.data_stride ? req.data_stride : page_size;
-            u8 *ptr = req.data;
-            for (u32 i = 0; i < req.count; i++) {
-                rc = ftl_read_page_mt(w->ftl, w->taa, req.lba + (u64)i * lba_step, ptr);
-                if (rc != HFSSS_OK)
-                    break;
-                ptr += data_step;
-            }
-            break;
-        }
-        case IO_OP_WRITE: {
-            u32 page_size = w->ftl->config.page_size;
-            u32 lba_step = req.lba_stride ? req.lba_stride : 1;
-            u32 data_step = req.data_stride ? req.data_stride : page_size;
-            const u8 *ptr = req.data;
-            for (u32 i = 0; i < req.count; i++) {
-                rc = ftl_write_page_mt(w->ftl, w->taa, req.lba + (u64)i * lba_step, ptr);
-                if (rc != HFSSS_OK)
-                    break;
-                ptr += data_step;
-            }
-            break;
-        }
-        case IO_OP_TRIM: {
-            u32 lba_step = req.lba_stride ? req.lba_stride : 1;
-            u32 processed = 0;
-            while (processed < req.count) {
-                u32 remaining = req.count - processed;
-                u32 slice = remaining > FTL_TRIM_SLICE_PAGES
-                                ? FTL_TRIM_SLICE_PAGES
-                                : remaining;
-                for (u32 i = 0; i < slice; i++) {
-                    u32 idx = processed + i;
-                    rc = ftl_trim_page_mt(w->ftl, w->taa,
-                                          req.lba + (u64)idx * lba_step);
-                    if (rc != HFSSS_OK)
-                        break;
-                }
-                if (rc != HFSSS_OK)
-                    break;
-                processed += slice;
-                if (processed < req.count)
-                    sched_yield();
-            }
-            break;
-        }
-        case IO_OP_FLUSH:
-            rc = HFSSS_OK;
-            break;
-        default:
-            rc = HFSSS_ERR_INVAL;
-            break;
-        }
-
-        cpl.nbd_handle = req.nbd_handle;
-        cpl.data_offset = req.data_offset;
-        cpl.byte_len = req.byte_len;
-        cpl.status = rc;
-        w->ops_completed++;
-        if (rc != HFSSS_OK)
-            w->ops_failed++;
-
-        while (!io_ring_push(&w->completion_ring, &cpl)) {
-            sched_yield();
-        }
+        int rc = ftl_worker_execute_request(w, &req, true);
+        ftl_worker_complete_request(w, &req, rc);
     }
 
     return NULL;

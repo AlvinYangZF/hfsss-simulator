@@ -1282,7 +1282,8 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
 
     ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     if (ret == HFSSS_ERR_NOSPC) {
-        ftl_gc_trigger(ctx, GC_TRIGGER_HOST_WRITE);
+        gc_set_trigger(&ctx->gc, GC_TRIGGER_HOST_WRITE);
+        (void)gc_run_mt(&ctx->gc, &ctx->block_mgr, taa, ctx->hal);
         ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     }
     if (ret != HFSSS_OK) {

@@ -1,5 +1,9 @@
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
 
 #include "ftl/ftl_map.h"
 
@@ -125,6 +129,95 @@ static void test_update_if_equal(void)
     ftl_map_cleanup(&map);
 }
 
+struct cas_race_ctx {
+    struct ftl_map_ctx *map;
+    atomic_uint iter;
+    atomic_uint done;
+    u64 lba;
+    union ppn src;
+    union ppn gc_ppn;
+};
+
+static void *cas_race_gc_worker(void *arg)
+{
+    struct cas_race_ctx *ctx = (struct cas_race_ctx *)arg;
+    u32 seen = 0;
+
+    for (;;) {
+        u32 iter = atomic_load_explicit(&ctx->iter, memory_order_acquire);
+        if (iter == UINT32_MAX)
+            break;
+        if (iter == seen) {
+            sched_yield();
+            continue;
+        }
+        seen = iter;
+        bool updated = false;
+        (void)ftl_map_update_if_equal(ctx->map, ctx->lba, ctx->src,
+                                      ctx->gc_ppn, &updated);
+        atomic_store_explicit(&ctx->done, seen, memory_order_release);
+    }
+    return NULL;
+}
+
+static void test_update_if_equal_is_atomic_against_writer(void)
+{
+    printf("\n=== ftl_map update_if_equal writer race ===\n");
+
+    struct ftl_map_ctx map;
+    struct cas_race_ctx ctx;
+    pthread_t tid;
+    union ppn src, gc_ppn, host_ppn, got;
+    u32 stale_overwrites = 0;
+
+    memset(&map, 0, sizeof(map));
+    memset(&ctx, 0, sizeof(ctx));
+    src.raw = 0x1000;
+    gc_ppn.raw = 0x2000;
+    host_ppn.raw = 0x3000;
+    got.raw = 0;
+
+    TEST_ASSERT(ftl_map_init(&map, 128) == HFSSS_OK,
+                "race map init succeeds");
+
+    ctx.map = &map;
+    ctx.lba = 7;
+    ctx.src = src;
+    ctx.gc_ppn = gc_ppn;
+    atomic_init(&ctx.iter, 0);
+    atomic_init(&ctx.done, 0);
+    TEST_ASSERT(pthread_create(&tid, NULL, cas_race_gc_worker, &ctx) == 0,
+                "race worker starts");
+
+    for (u32 i = 1; i <= 20000; i++) {
+        if (ftl_map_update(&map, ctx.lba, src, NULL) != HFSSS_OK) {
+            stale_overwrites++;
+            break;
+        }
+        atomic_store_explicit(&ctx.iter, i, memory_order_release);
+        sched_yield();
+        if (ftl_map_update(&map, ctx.lba, host_ppn, NULL) != HFSSS_OK) {
+            stale_overwrites++;
+            break;
+        }
+        while (atomic_load_explicit(&ctx.done, memory_order_acquire) != i) {
+            sched_yield();
+        }
+        if (ftl_map_lookup(&map, ctx.lba, &got) == HFSSS_OK &&
+            got.raw == gc_ppn.raw) {
+            stale_overwrites++;
+            break;
+        }
+    }
+
+    atomic_store_explicit(&ctx.iter, UINT32_MAX, memory_order_release);
+    pthread_join(tid, NULL);
+
+    TEST_ASSERT(stale_overwrites == 0,
+                "CAS never overwrites a concurrent host writer");
+    ftl_map_cleanup(&map);
+}
+
 int main(void)
 {
     printf("FTL runtime map tests\n");
@@ -133,6 +226,7 @@ int main(void)
     test_lookup_update_trim();
     test_p2l_collision_lookup();
     test_update_if_equal();
+    test_update_if_equal_is_atomic_against_writer();
 
     printf("\n========================================\n");
     printf("Tests run: %d, Passed: %d, Failed: %d\n", total, passed, failed);
