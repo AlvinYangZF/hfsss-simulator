@@ -414,6 +414,67 @@ int ftl_dump_rebuild_apply_sb_journal(
     return HFSSS_OK;
 }
 
+int ftl_dump_rebuild_force_set(struct ftl_dump_rebuild_ctx *ctx,
+                               u64 lba, u64 ppn_raw, u64 sequence)
+{
+    int ret;
+
+    if (!ctx || !ctx->initialized || lba >= ctx->total_lbas) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    ret = ftl_dump_rebuild_apply_raw(ctx, lba, ppn_raw, sequence);
+    return ret == HFSSS_ERR_AGAIN ? HFSSS_OK : ret;
+}
+
+int ftl_dump_rebuild_apply_trim_bitmap(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_trim_bitmap_header *hdr,
+    const u64 *bitmap_words,
+    u64 word_count)
+{
+    if (!ctx || !ctx->initialized || !hdr ||
+        (!bitmap_words && word_count != 0)) {
+        return HFSSS_ERR_INVAL;
+    }
+    if (hdr->word_bits != 64 || hdr->bit_count > hdr->lba_count) {
+        return HFSSS_ERR_INVAL;
+    }
+    if (hdr->bit_count > word_count * 64) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 bit = 0; bit < hdr->bit_count; bit++) {
+        u64 word = bit / 64;
+        u64 mask = 1ULL << (bit % 64);
+        u64 lba;
+        struct ftl_dump_rebuild_entry *entry;
+        int ret;
+
+        if ((bitmap_words[word] & mask) == 0) {
+            continue;
+        }
+
+        lba = hdr->base_lba + bit;
+        if (lba < hdr->base_lba || lba >= ctx->total_lbas) {
+            ctx->skipped_records++;
+            continue;
+        }
+
+        entry = &ctx->l2p[lba];
+        if (entry->sequence > hdr->bitmap_epoch) {
+            continue;
+        }
+
+        ret = ftl_dump_rebuild_apply_raw(ctx, lba, 0, hdr->bitmap_epoch);
+        if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+            return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out)
 {

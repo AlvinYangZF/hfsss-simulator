@@ -120,6 +120,15 @@ struct ftl_dump_sb_journal_record {
     u32 flags;
 };
 
+struct ftl_dump_trim_bitmap_header {
+    u64 base_lba;
+    u64 lba_count;
+    u64 bitmap_epoch;
+    u64 bit_count;
+    u32 word_bits;
+    u32 flags;
+};
+
 struct ftl_dump_rebuild_entry {
     u64 ppn_raw;
     u64 sequence;
@@ -165,6 +174,13 @@ int ftl_dump_rebuild_apply_sb_journal(
     struct ftl_dump_rebuild_ctx *ctx,
     const struct ftl_dump_sb_journal_record *records,
     u64 count);
+int ftl_dump_rebuild_force_set(struct ftl_dump_rebuild_ctx *ctx,
+                               u64 lba, u64 ppn_raw, u64 sequence);
+int ftl_dump_rebuild_apply_trim_bitmap(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_trim_bitmap_header *hdr,
+    const u64 *bitmap_words,
+    u64 word_count);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 
