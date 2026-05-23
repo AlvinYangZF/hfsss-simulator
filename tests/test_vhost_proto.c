@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "vhost_user_proto.h"
+#include "vhost/vhost_user_proto.h"
 #include "vhost/vhost_user_blk.h"
 
 /* -------------------------------------------------------------------------
