@@ -475,6 +475,33 @@ int ftl_dump_rebuild_apply_trim_bitmap(
     return HFSSS_OK;
 }
 
+int ftl_dump_rebuild_apply_trim_ranges(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_trim_range_record *records,
+    u64 count)
+{
+    if (!ctx || !ctx->initialized || (!records && count != 0)) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 i = 0; i < count; i++) {
+        int ret;
+
+        if (records[i].length == 0) {
+            return HFSSS_ERR_INVAL;
+        }
+
+        ret = ftl_dump_rebuild_clear_range(ctx, records[i].start_lba,
+                                           records[i].length,
+                                           records[i].sequence);
+        if (ret != HFSSS_OK) {
+            return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out)
 {

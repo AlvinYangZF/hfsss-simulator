@@ -129,6 +129,13 @@ struct ftl_dump_trim_bitmap_header {
     u32 flags;
 };
 
+struct ftl_dump_trim_range_record {
+    u64 sequence;
+    u64 start_lba;
+    u64 length;
+    u32 flags;
+};
+
 struct ftl_dump_rebuild_entry {
     u64 ppn_raw;
     u64 sequence;
@@ -181,6 +188,10 @@ int ftl_dump_rebuild_apply_trim_bitmap(
     const struct ftl_dump_trim_bitmap_header *hdr,
     const u64 *bitmap_words,
     u64 word_count);
+int ftl_dump_rebuild_apply_trim_ranges(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_trim_range_record *records,
+    u64 count);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 

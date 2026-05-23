@@ -31,8 +31,31 @@ static void test_trim_bitmap_clears_only_at_bitmap_epoch(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_trim_range_sequence_vs_write_sequence(void)
+{
+    struct ftl_dump_rebuild_ctx rebuild;
+    struct ftl_dump_trim_range_record tr;
+    union ppn ppn;
+
+    memset(&rebuild, 0, sizeof(rebuild));
+    memset(&tr, 0, sizeof(tr));
+    tr.start_lba = 10;
+    tr.length = 8;
+    tr.sequence = 200;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 128) == HFSSS_OK);
+    assert(ftl_dump_rebuild_force_set(&rebuild, 12, 0x1200, 199) == HFSSS_OK);
+    assert(ftl_dump_rebuild_force_set(&rebuild, 13, 0x1300, 201) == HFSSS_OK);
+    assert(ftl_dump_rebuild_apply_trim_ranges(&rebuild, &tr, 1) == HFSSS_OK);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 12, &ppn) == HFSSS_ERR_NOENT);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 13, &ppn) == HFSSS_OK);
+    assert(ppn.raw == 0x1300);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_trim_bitmap_clears_only_at_bitmap_epoch();
+    test_trim_range_sequence_vs_write_sequence();
     return 0;
 }
