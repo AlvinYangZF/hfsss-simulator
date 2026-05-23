@@ -24,6 +24,20 @@ static int ftl_dump_rebuild_apply_raw(struct ftl_dump_rebuild_ctx *ctx,
     return HFSSS_OK;
 }
 
+static const struct ftl_dump_map_dir_record *ftl_dump_find_map_dir(
+    const struct ftl_dump_map_dir_record *dirs, u64 dir_count,
+    const struct ftl_dump_map_page_record *page)
+{
+    for (u64 i = 0; i < dir_count; i++) {
+        if (dirs[i].map_page_id == page->map_page_id &&
+            dirs[i].base_lba == page->base_lba) {
+            return &dirs[i];
+        }
+    }
+
+    return NULL;
+}
+
 int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
                          u64 total_lbas, u64 page_size,
                          u64 snapshot_sequence)
@@ -176,6 +190,77 @@ int ftl_dump_rebuild_apply_l2p_records(
                                          records[i].sequence);
         if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
             return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
+int ftl_dump_rebuild_apply_map_pages(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_map_dir_record *dirs,
+    u64 dir_count,
+    const struct ftl_dump_map_page_record *pages,
+    u64 page_count)
+{
+    if (!ctx || !ctx->initialized ||
+        (!dirs && dir_count != 0) || (!pages && page_count != 0)) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 i = 0; i < dir_count; i++) {
+        if (dirs[i].entry_count > FTL_DUMP_MAP_PAGE_ENTRIES) {
+            return HFSSS_ERR_INVAL;
+        }
+    }
+
+    for (u64 i = 0; i < page_count; i++) {
+        const struct ftl_dump_map_page_record *page = &pages[i];
+        const struct ftl_dump_map_dir_record *dir;
+
+        if (page->entry_count > FTL_DUMP_MAP_PAGE_ENTRIES) {
+            return HFSSS_ERR_INVAL;
+        }
+
+        dir = ftl_dump_find_map_dir(dirs, dir_count, page);
+        if (!dir || page->entry_count > dir->entry_count) {
+            ctx->skipped_records++;
+            continue;
+        }
+
+        for (u32 j = 0; j < page->entry_count; j++) {
+            const struct ftl_dump_map_page_entry *entry = &page->entries[j];
+            u64 lba = page->base_lba + entry->lba_delta;
+            int ret;
+
+            switch (entry->state) {
+            case FTL_DUMP_MAP_EMPTY:
+                break;
+            case FTL_DUMP_MAP_PRESENT:
+                if (lba >= ctx->total_lbas) {
+                    ctx->skipped_records++;
+                    break;
+                }
+                ret = ftl_dump_rebuild_apply_raw(ctx, lba, entry->ppn_raw,
+                                                 entry->sequence);
+                if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+                    return ret;
+                }
+                break;
+            case FTL_DUMP_MAP_TRIMMED:
+                if (lba >= ctx->total_lbas) {
+                    ctx->skipped_records++;
+                    break;
+                }
+                ret = ftl_dump_rebuild_apply_raw(ctx, lba, 0,
+                                                 entry->sequence);
+                if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+                    return ret;
+                }
+                break;
+            default:
+                return HFSSS_ERR_INVAL;
+            }
         }
     }
 

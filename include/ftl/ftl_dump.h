@@ -6,6 +6,7 @@
 
 #define FTL_DUMP_MAGIC   0x44505446u
 #define FTL_DUMP_VERSION 1u
+#define FTL_DUMP_MAP_PAGE_ENTRIES 512u
 
 enum ftl_dump_section_type {
     FTL_DUMP_SECTION_MANIFEST = 1,
@@ -53,6 +54,34 @@ struct ftl_dump_l2p_record {
     u32 reserved;
 };
 
+enum ftl_dump_map_entry_state {
+    FTL_DUMP_MAP_EMPTY = 0,
+    FTL_DUMP_MAP_PRESENT = 1,
+    FTL_DUMP_MAP_TRIMMED = 2,
+};
+
+struct ftl_dump_map_dir_record {
+    u64 map_page_id;
+    u64 base_lba;
+    u32 entry_count;
+    u64 sequence;
+};
+
+struct ftl_dump_map_page_entry {
+    u16 lba_delta;
+    u8 state;
+    u8 reserved;
+    u64 ppn_raw;
+    u64 sequence;
+};
+
+struct ftl_dump_map_page_record {
+    u64 map_page_id;
+    u64 base_lba;
+    u32 entry_count;
+    struct ftl_dump_map_page_entry entries[FTL_DUMP_MAP_PAGE_ENTRIES];
+};
+
 struct ftl_dump_rebuild_entry {
     u64 ppn_raw;
     u64 sequence;
@@ -85,6 +114,12 @@ int ftl_dump_rebuild_apply_l2p_records(
     struct ftl_dump_rebuild_ctx *ctx,
     const struct ftl_dump_l2p_record *records,
     u64 count);
+int ftl_dump_rebuild_apply_map_pages(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_map_dir_record *dirs,
+    u64 dir_count,
+    const struct ftl_dump_map_page_record *pages,
+    u64 page_count);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 

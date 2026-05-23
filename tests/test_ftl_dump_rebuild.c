@@ -27,8 +27,39 @@ static void test_flat_l2p_dump_round_trip(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_multilevel_map_page_rebuild(void)
+{
+    struct ftl_dump_map_dir_record dir;
+    struct ftl_dump_map_page_record page;
+    struct ftl_dump_rebuild_ctx rebuild;
+    union ppn ppn;
+
+    memset(&dir, 0, sizeof(dir));
+    memset(&page, 0, sizeof(page));
+    memset(&rebuild, 0, sizeof(rebuild));
+    dir.map_page_id = 2;
+    dir.base_lba = 1024;
+    dir.entry_count = 512;
+    dir.sequence = 50;
+
+    page.map_page_id = 2;
+    page.base_lba = 1024;
+    page.entry_count = 512;
+    page.entries[3].lba_delta = 3;
+    page.entries[3].ppn_raw = 0x345;
+    page.entries[3].sequence = 51;
+    page.entries[3].state = FTL_DUMP_MAP_PRESENT;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 4096) == HFSSS_OK);
+    assert(ftl_dump_rebuild_apply_map_pages(&rebuild, &dir, 1, &page, 1) == HFSSS_OK);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 1027, &ppn) == HFSSS_OK);
+    assert(ppn.raw == 0x345);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
+    test_multilevel_map_page_rebuild();
     return 0;
 }
