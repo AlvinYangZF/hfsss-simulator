@@ -360,11 +360,6 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         return ret;
     }
 
-    /* Recover mapping from superblock if a valid checkpoint exists */
-    if (sb_has_valid_checkpoint(&ctx->sb)) {
-        sb_recover(&ctx->sb, &ctx->mapping, &ctx->block_mgr);
-    }
-
     ret = backend_sched_init(&ctx->backend_sched, config);
     if (ret != HFSSS_OK) {
         sb_cleanup(&ctx->sb);
@@ -386,6 +381,23 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         return ret;
     }
     ctx->dsb_mgr.backend_sched = &ctx->backend_sched;
+
+    /* Recover mapping and DSB metadata from superblock if a checkpoint exists. */
+    if (sb_has_valid_checkpoint(&ctx->sb)) {
+        ret = sb_recover_ex(&ctx->sb, &ctx->mapping, &ctx->block_mgr,
+                            &ctx->dsb_mgr);
+        if (ret != HFSSS_OK) {
+            dsb_mgr_cleanup(&ctx->dsb_mgr);
+            backend_sched_cleanup(&ctx->backend_sched);
+            sb_cleanup(&ctx->sb);
+            block_mgr_cleanup(&ctx->block_mgr);
+            mapping_cleanup(&ctx->mapping);
+            free(ctx->cwbs);
+            mutex_cleanup(&ctx->lock);
+            return ret;
+        }
+        ctx->host_open_dsb = ctx->dsb_mgr.open_list;
+    }
 
     /* Initialize GC */
     ret = gc_init(&ctx->gc, config->gc_policy, config->gc_threshold,
@@ -596,7 +608,12 @@ int ftl_trim(struct ftl_ctx *ctx, u64 lba, u32 len)
         ret = mapping_remove(&ctx->mapping, lba + i);
         /* Ignore error - page may not be mapped */
         (void)ret;
-        sb_journal_append(&ctx->sb, JRNL_OP_TRIM, lba + i, 0);
+    }
+
+    if (pages == 1) {
+        sb_journal_append(&ctx->sb, JRNL_OP_TRIM, lba, 0);
+    } else if (pages > 1) {
+        sb_journal_append_range(&ctx->sb, JRNL_OP_TRIM_RANGE, lba, 0, pages, 0);
     }
 
     /* Update stats */
@@ -641,7 +658,7 @@ int ftl_flush(struct ftl_ctx *ctx)
 
     /* Flush journal buffer and write checkpoint to superblock */
     sb_journal_flush(&ctx->sb);
-    sb_checkpoint_write(&ctx->sb, &ctx->mapping);
+    sb_checkpoint_write_ex(&ctx->sb, &ctx->mapping, &ctx->dsb_mgr);
 
     mutex_unlock(&ctx->lock);
 
@@ -713,7 +730,7 @@ int ftl_checkpoint(struct ftl_ctx *ctx)
         return HFSSS_ERR_INVAL;
     }
     sb_journal_flush(&ctx->sb);
-    return sb_checkpoint_write(&ctx->sb, &ctx->mapping);
+    return sb_checkpoint_write_ex(&ctx->sb, &ctx->mapping, &ctx->dsb_mgr);
 }
 
 static int ftl_dsb_gc_run(struct ftl_ctx *ctx)
