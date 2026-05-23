@@ -33,8 +33,30 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HFSSS_BLACKBOX_ENV="$SCRIPT_DIR/qemu_blackbox/lib/env.sh"
+if [ ! -f "$HFSSS_BLACKBOX_ENV" ]; then
+    echo "FATAL: missing HFSSS black-box environment library: $HFSSS_BLACKBOX_ENV" >&2
+    exit 1
+fi
 # shellcheck source=qemu_blackbox/lib/env.sh
-. "$SCRIPT_DIR/qemu_blackbox/lib/env.sh"
+. "$HFSSS_BLACKBOX_ENV"
+
+for fn in \
+    hfsss_blackbox_init_defaults \
+    hfsss_blackbox_prepare_dirs \
+    hfsss_blackbox_start_env \
+    hfsss_blackbox_wait_for_guest_ready \
+    hfsss_blackbox_cleanup \
+    hfsss_guest_run \
+    hfsss_guest_capture \
+    hfsss_die \
+    hfsss_warn
+do
+    if ! declare -f "$fn" >/dev/null 2>&1; then
+        echo "FATAL: required HFSSS black-box helper not found: $fn" >&2
+        exit 1
+    fi
+done
 
 usage() {
     sed -n '2,28p' "$0"

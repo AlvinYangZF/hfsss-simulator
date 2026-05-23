@@ -30,90 +30,16 @@
 #define LBA_SIZE           4096
 #define IOS_PER_BATCH      64
 #define CSV_INTERVAL_SEC   1
-#define LATENCY_WINDOW     1000
+#define STRESS_LATENCY_WINDOW 1000
 #define SEED               0xCAFEBABEu
+
+#include "stress_common.h"
 
 /* ---------------------------------------------------------------
  * Helpers
  * ------------------------------------------------------------- */
-static uint64_t now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec;
-}
-
-static const char *now_ts(void) {
-    static char buf[16];
-    time_t t = time(NULL);
-    struct tm *tm_info = localtime(&t);
-    strftime(buf, sizeof(buf), "%H:%M:%S", tm_info);
-    return buf;
-}
-
-static uint32_t lcg(uint32_t state) {
-    return state * 1664525u + 1013904223u;
-}
-
-static void fill_pattern(void *buf, uint32_t lba_idx, uint64_t gen) {
-    uint32_t *p = (uint32_t *)buf;
-    uint32_t s = (uint32_t)(lba_idx ^ (gen * 0x9e3779b9u));
-    for (int i = 0; i < (int)(LBA_SIZE / 4); i++) {
-        s = lcg(s);
-        p[i] = s;
-    }
-}
-
-static bool verify_pattern(const void *buf, uint32_t lba_idx, uint64_t gen) {
-    const uint32_t *p = (const uint32_t *)buf;
-    uint32_t s = (uint32_t)(lba_idx ^ (gen * 0x9e3779b9u));
-    for (int i = 0; i < (int)(LBA_SIZE / 4); i++) {
-        s = lcg(s);
-        if (p[i] != s) return false;
-    }
-    return true;
-}
-
 static volatile bool g_stop = false;
 static void handle_sigint(int sig) { (void)sig; g_stop = true; }
-
-/* ---------------------------------------------------------------
- * Rolling latency tracker (simple ring buffer for P99)
- * ------------------------------------------------------------- */
-struct latency_ring {
-    uint64_t buf[LATENCY_WINDOW];
-    uint32_t head;
-    uint32_t count;
-};
-
-static void lat_init(struct latency_ring *r) {
-    memset(r, 0, sizeof(*r));
-}
-
-static void lat_record(struct latency_ring *r, uint64_t ns) {
-    r->buf[r->head] = ns;
-    r->head = (r->head + 1) % LATENCY_WINDOW;
-    if (r->count < LATENCY_WINDOW) r->count++;
-}
-
-static uint64_t lat_p99(struct latency_ring *r) {
-    if (r->count == 0) return 0;
-    /* Copy and sort for percentile (partial sort to P99) */
-    uint64_t copy[LATENCY_WINDOW];
-    memcpy(copy, r->buf, r->count * sizeof(uint64_t));
-    /* Simple insertion sort for small ring; adequate for 1K entries */
-    for (uint32_t i = 1; i < r->count; i++) {
-        uint64_t v = copy[i];
-        int32_t j = (int32_t)i - 1;
-        while (j >= 0 && copy[j] > v) {
-            copy[j + 1] = copy[j];
-            j--;
-        }
-        copy[j + 1] = v;
-    }
-    uint32_t idx = (uint32_t)(r->count * 0.99);
-    if (idx >= r->count) idx = r->count - 1;
-    return copy[idx];
-}
 
 /* ---------------------------------------------------------------
  * main
@@ -131,16 +57,19 @@ int main(int argc, char *argv[]) {
 
     if (duration_s < 10)  duration_s = 10;
     if (fill_pct < 10)    fill_pct   = 10;
+    /* Reserve OP/free-block headroom so the pressure phase can still make
+     * forward progress instead of failing at an artificial 100% fill wall. */
     if (fill_pct > 98)    fill_pct   = 98;
 
     printf("========================================\n");
     printf("HFSSS GC Pressure Stress Test\n");
     printf("========================================\n");
-    printf("Started    : %s\n", now_ts());
+    printf("Started    : %s\n", stress_now_ts());
     printf("Duration   : %d seconds\n", duration_s);
     printf("Fill %%     : %d%%\n", fill_pct);
     printf("CSV output : %s\n", csv_path);
-    uint64_t total_errors = 1;
+    uint64_t total_errors = 0;
+    int exit_code = 1;
 
     printf("----------------------------------------\n\n");
 
@@ -196,9 +125,9 @@ int main(int argc, char *argv[]) {
     uint64_t *lba_gen = calloc(total_lbas, sizeof(uint64_t));
     uint8_t  *wbuf    = malloc(LBA_SIZE);
     uint8_t  *rbuf    = malloc(LBA_SIZE);
-    struct latency_ring write_lat, read_lat;
-    lat_init(&write_lat);
-    lat_init(&read_lat);
+    struct stress_latency_ring write_lat, read_lat;
+    stress_lat_init(&write_lat);
+    stress_lat_init(&read_lat);
 
     if (!lba_gen || !wbuf || !rbuf) {
         fprintf(stderr, "[FATAL] OOM allocating buffers\n");
@@ -233,12 +162,12 @@ int main(int argc, char *argv[]) {
     uint64_t written_lbas  = 0;
     uint32_t rng = SEED;
 
-    uint64_t phase1_start = now_s();
+    uint64_t phase1_start = stress_now_s();
     uint64_t last_csv_s   = phase1_start;
 
     for (uint64_t lba = 0; lba < fill_lbas && !g_stop; lba++) {
         uint64_t gen = 1;
-        fill_pattern(wbuf, (uint32_t)lba, gen);
+        stress_fill_pattern(wbuf, LBA_SIZE, (uint32_t)lba, gen);
         int rc = nvme_uspace_write(&dev, 1, lba, 1, wbuf);
         if (rc == HFSSS_OK) {
             lba_gen[lba] = gen;
@@ -251,7 +180,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* CSV tick every second */
-        uint64_t t = now_s();
+        uint64_t t = stress_now_s();
         if (t > last_csv_s) {
             last_csv_s = t;
             struct ftl_stats st;
@@ -273,8 +202,8 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)free_blks,
                     (unsigned long long)st.host_write_pages,
                     st.waf,
-                    (unsigned long long)(lat_p99(&write_lat) / 1000),
-                    (unsigned long long)(lat_p99(&read_lat) / 1000),
+                    (unsigned long long)(stress_lat_p99(&write_lat) / 1000),
+                    (unsigned long long)(stress_lat_p99(&read_lat) / 1000),
                     (unsigned long long)write_errors,
                     (unsigned long long)read_errors,
                     (unsigned long long)corrupt_count,
@@ -284,7 +213,7 @@ int main(int argc, char *argv[]) {
     }
     nvme_uspace_flush(&dev, 1);
 
-    uint64_t phase1_elapsed = now_s() - phase1_start;
+    uint64_t phase1_elapsed = stress_now_s() - phase1_start;
     printf("[PHASE 1] Complete: %llu LBAs written in %llus "
            "(%llu writes, %llu NOSPC, %llu errors)\n",
            (unsigned long long)written_lbas,
@@ -298,22 +227,22 @@ int main(int argc, char *argv[]) {
      * ============================================================= */
     printf("[PHASE 2] Random overwrite pressure for %ds...\n", duration_s);
 
-    uint64_t phase2_start   = now_s();
+    uint64_t phase2_start   = stress_now_s();
     uint64_t phase2_deadline = phase2_start + (uint64_t)duration_s;
     last_csv_s = phase2_start;
 
     uint64_t phase2_writes = 0;
     uint64_t phase2_reads  = 0;
 
-    while (!g_stop && now_s() < phase2_deadline) {
+    while (!g_stop && stress_now_s() < phase2_deadline) {
         for (int i = 0; i < IOS_PER_BATCH && !g_stop &&
-             now_s() < phase2_deadline; i++) {
+             stress_now_s() < phase2_deadline; i++) {
 
-            rng = lcg(rng);
+            rng = stress_lcg(rng);
             uint64_t lba = rng % total_lbas;
 
             /* 10% reads, 90% writes — bias toward GC pressure */
-            rng = lcg(rng);
+            rng = stress_lcg(rng);
             bool do_read = (written_lbas > 0) &&
                            ((rng % 100) < 10) &&
                            (lba_gen[lba] > 0);
@@ -322,14 +251,15 @@ int main(int argc, char *argv[]) {
                 uint64_t t0 = get_time_ns();
                 int rc = nvme_uspace_read(&dev, 1, lba, 1, rbuf);
                 uint64_t lat_ns = get_time_ns() - t0;
-                lat_record(&read_lat, lat_ns);
+                stress_lat_record(&read_lat, lat_ns);
 
                 if (rc != HFSSS_OK) {
                     read_errors++;
                 } else {
                     total_reads++;
                     phase2_reads++;
-                    if (!verify_pattern(rbuf, (uint32_t)lba, lba_gen[lba])) {
+                    if (!stress_verify_pattern(rbuf, LBA_SIZE,
+                                               (uint32_t)lba, lba_gen[lba])) {
                         corrupt_count++;
                         fprintf(stderr,
                             "[CORRUPT] LBA=%llu gen=%llu "
@@ -342,12 +272,12 @@ int main(int argc, char *argv[]) {
                 }
             } else {
                 uint64_t gen = lba_gen[lba] + 1;
-                fill_pattern(wbuf, (uint32_t)lba, gen);
+                stress_fill_pattern(wbuf, LBA_SIZE, (uint32_t)lba, gen);
 
                 uint64_t t0 = get_time_ns();
                 int rc = nvme_uspace_write(&dev, 1, lba, 1, wbuf);
                 uint64_t lat_ns = get_time_ns() - t0;
-                lat_record(&write_lat, lat_ns);
+                stress_lat_record(&write_lat, lat_ns);
 
                 if (rc == HFSSS_OK) {
                     lba_gen[lba] = gen;
@@ -368,7 +298,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* CSV tick every second */
-        uint64_t t = now_s();
+        uint64_t t = stress_now_s();
         if (t > last_csv_s) {
             last_csv_s = t;
             struct ftl_stats st;
@@ -396,8 +326,8 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)free_blks,
                     (unsigned long long)st.host_write_pages,
                     st.waf,
-                    (unsigned long long)(lat_p99(&write_lat) / 1000),
-                    (unsigned long long)(lat_p99(&read_lat) / 1000),
+                    (unsigned long long)(stress_lat_p99(&write_lat) / 1000),
+                    (unsigned long long)(stress_lat_p99(&read_lat) / 1000),
                     (unsigned long long)write_errors,
                     (unsigned long long)read_errors,
                     (unsigned long long)corrupt_count,
@@ -407,14 +337,14 @@ int main(int argc, char *argv[]) {
             /* Console progress */
             printf("[%s | %4llus] wr=%llu rd=%llu gc=%llu free=%llu "
                    "waf=%.2f w_p99=%lluus nospc=%llu corrupt=%llu\n",
-                   now_ts(),
+                   stress_now_ts(),
                    (unsigned long long)(t - phase2_start),
                    (unsigned long long)phase2_writes,
                    (unsigned long long)phase2_reads,
                    (unsigned long long)gc_count_raw,
                    (unsigned long long)free_blks,
                    st.waf,
-                   (unsigned long long)(lat_p99(&write_lat) / 1000),
+                   (unsigned long long)(stress_lat_p99(&write_lat) / 1000),
                    (unsigned long long)nospc_errors,
                    (unsigned long long)corrupt_count);
         }
@@ -443,7 +373,8 @@ int main(int argc, char *argv[]) {
         }
         total_reads++;
         verified++;
-        if (!verify_pattern(rbuf, (uint32_t)lba, lba_gen[lba])) {
+        if (!stress_verify_pattern(rbuf, LBA_SIZE,
+                                   (uint32_t)lba, lba_gen[lba])) {
             final_corrupt++;
             if (final_corrupt <= 5) {
                 fprintf(stderr, "[CORRUPT] final sweep LBA=%llu gen=%llu\n",
@@ -454,13 +385,13 @@ int main(int argc, char *argv[]) {
     }
 
     /* ---- final stats ---- */
-    uint64_t total_s = now_s() - phase2_start;
+    uint64_t total_s = stress_now_s() - phase2_start;
     struct ftl_stats final_stats;
     sssim_get_stats(&dev.sssim, &final_stats);
     u64 final_free = block_get_free_count(&dev.sssim.ftl.block_mgr);
 
     /* Final CSV row */
-    uint64_t t_end = now_s();
+    uint64_t t_end = stress_now_s();
     fprintf(csv, "final,%llu,%llu,%llu,%llu,"
             "%llu,%llu,%llu,%llu,"
             "%llu,%llu,%.3f,"
@@ -477,8 +408,8 @@ int main(int argc, char *argv[]) {
             (unsigned long long)final_free,
             (unsigned long long)final_stats.host_write_pages,
             final_stats.waf,
-            (unsigned long long)(lat_p99(&write_lat) / 1000),
-            (unsigned long long)(lat_p99(&read_lat) / 1000),
+            (unsigned long long)(stress_lat_p99(&write_lat) / 1000),
+            (unsigned long long)(stress_lat_p99(&read_lat) / 1000),
             (unsigned long long)write_errors,
             (unsigned long long)read_errors,
             (unsigned long long)(corrupt_count + final_corrupt),
@@ -507,9 +438,9 @@ int main(int argc, char *argv[]) {
            (unsigned long long)final_corrupt,
            (unsigned long long)verified);
     printf("  Write P99 latency : %llu us\n",
-           (unsigned long long)(lat_p99(&write_lat) / 1000));
+           (unsigned long long)(stress_lat_p99(&write_lat) / 1000));
     printf("  Read  P99 latency : %llu us\n",
-           (unsigned long long)(lat_p99(&read_lat) / 1000));
+           (unsigned long long)(stress_lat_p99(&read_lat) / 1000));
     printf("  ----------------------------------------\n");
     printf("  GC cycles         : %llu\n",
            (unsigned long long)final_stats.gc_count);
@@ -534,6 +465,7 @@ int main(int argc, char *argv[]) {
                     corrupt_count + final_corrupt;
     if (total_errors == 0) {
         printf("\n  [PASS] No errors detected. CSV: %s\n\n", csv_path);
+        exit_code = 0;
     } else {
         printf("\n  [FAIL] %llu error(s) detected!\n\n",
                (unsigned long long)total_errors);
@@ -547,5 +479,5 @@ cleanup:
     nvme_uspace_delete_io_cq(&dev, 1);
     nvme_uspace_dev_stop(&dev);
     nvme_uspace_dev_cleanup(&dev);
-    return (total_errors == 0) ? 0 : 1;
+    return exit_code;
 }

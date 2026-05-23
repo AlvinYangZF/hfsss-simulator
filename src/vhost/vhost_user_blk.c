@@ -25,7 +25,7 @@
 #include <sys/uio.h>
 
 #include "vhost/vhost_user_blk.h"
-#include "vhost_user_proto.h"
+#include "vhost/vhost_user_proto.h"
 #include "pcie/nvme_uspace.h"
 #include "pcie/nvme.h"
 #include "sssim.h"
