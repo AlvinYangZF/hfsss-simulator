@@ -84,10 +84,36 @@ static void test_write_trim_log_sequence_ordering(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_sb_journal_mirror_replay(void)
+{
+    struct ftl_dump_rebuild_ctx rebuild;
+    struct ftl_dump_sb_journal_record jrnl[2];
+    union ppn ppn;
+
+    memset(&rebuild, 0, sizeof(rebuild));
+    memset(jrnl, 0, sizeof(jrnl));
+    jrnl[0].sequence = 20;
+    jrnl[0].op = FTL_DUMP_JOURNAL_WRITE;
+    jrnl[0].lba = 33;
+    jrnl[0].ppn_raw = 0x3300;
+    jrnl[0].length = 1;
+
+    jrnl[1].sequence = 21;
+    jrnl[1].op = FTL_DUMP_JOURNAL_TRIM_RANGE;
+    jrnl[1].lba = 33;
+    jrnl[1].length = 1;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 128) == HFSSS_OK);
+    assert(ftl_dump_rebuild_apply_sb_journal(&rebuild, jrnl, 2) == HFSSS_OK);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 33, &ppn) == HFSSS_ERR_NOENT);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
     test_multilevel_map_page_rebuild();
     test_write_trim_log_sequence_ordering();
+    test_sb_journal_mirror_replay();
     return 0;
 }

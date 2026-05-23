@@ -362,6 +362,58 @@ int ftl_dump_rebuild_apply_map_log(struct ftl_dump_rebuild_ctx *ctx,
     return HFSSS_OK;
 }
 
+int ftl_dump_rebuild_apply_sb_journal(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_sb_journal_record *records,
+    u64 count)
+{
+    if (!ctx || !ctx->initialized || (!records && count != 0)) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 i = 0; i < count; i++) {
+        const struct ftl_dump_sb_journal_record *record = &records[i];
+        u32 op_len = record->length ? record->length : 1;
+        int ret;
+
+        if (record->lba >= ctx->total_lbas) {
+            ctx->skipped_records++;
+            continue;
+        }
+
+        switch (record->op) {
+        case FTL_DUMP_JOURNAL_WRITE:
+            for (u32 j = 0; j < op_len; j++) {
+                u64 lba = record->lba + j;
+
+                if (lba < record->lba || lba >= ctx->total_lbas) {
+                    ctx->skipped_records++;
+                    continue;
+                }
+                ret = ftl_dump_rebuild_apply_raw(ctx, lba,
+                                                 record->ppn_raw + j,
+                                                 record->sequence);
+                if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+                    return ret;
+                }
+            }
+            break;
+        case FTL_DUMP_JOURNAL_TRIM:
+        case FTL_DUMP_JOURNAL_TRIM_RANGE:
+            ret = ftl_dump_rebuild_clear_range(ctx, record->lba, op_len,
+                                               record->sequence);
+            if (ret != HFSSS_OK) {
+                return ret;
+            }
+            break;
+        default:
+            return HFSSS_ERR_INVAL;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out)
 {
