@@ -64,6 +64,53 @@ static const struct ftl_dump_map_dir_record *ftl_dump_find_map_dir(
     return NULL;
 }
 
+static u64 ftl_dump_next_pow2(u64 value)
+{
+    u64 cap = 1;
+
+    while (cap < value && cap <= (U64_MAX >> 1)) {
+        cap <<= 1;
+    }
+
+    return cap;
+}
+
+static int ftl_dump_p2l_insert(struct ftl_dump_rebuild_ctx *ctx,
+                               u64 ppn_raw, u64 lba)
+{
+    u64 start;
+
+    if (!ctx->p2l || ctx->p2l_capacity == 0 || ppn_raw == 0) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    start = ppn_raw & (ctx->p2l_capacity - 1);
+    for (u64 i = 0; i < ctx->p2l_capacity; i++) {
+        u64 idx = (start + i) & (ctx->p2l_capacity - 1);
+        struct ftl_dump_p2l_entry *entry = &ctx->p2l[idx];
+
+        if (!entry->valid) {
+            entry->valid = true;
+            entry->ppn_raw = ppn_raw;
+            entry->lba = lba;
+            ctx->p2l_entries++;
+            if (i != 0) {
+                ctx->p2l_collisions += i;
+            }
+            return HFSSS_OK;
+        }
+        if (entry->ppn_raw == ppn_raw) {
+            entry->lba = lba;
+            if (i != 0) {
+                ctx->p2l_collisions += i;
+            }
+            return HFSSS_OK;
+        }
+    }
+
+    return HFSSS_ERR_NOSPC;
+}
+
 int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
                          u64 total_lbas, u64 page_size,
                          u64 snapshot_sequence)
@@ -191,6 +238,7 @@ void ftl_dump_rebuild_cleanup(struct ftl_dump_rebuild_ctx *ctx)
     }
 
     free(ctx->l2p);
+    free(ctx->p2l);
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -500,6 +548,72 @@ int ftl_dump_rebuild_apply_trim_ranges(
     }
 
     return HFSSS_OK;
+}
+
+int ftl_dump_rebuild_p2l(struct ftl_dump_rebuild_ctx *ctx)
+{
+    u64 target;
+
+    if (!ctx || !ctx->initialized) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    free(ctx->p2l);
+    ctx->p2l = NULL;
+    ctx->p2l_capacity = 0;
+    ctx->p2l_entries = 0;
+    ctx->p2l_collisions = 0;
+
+    target = ctx->total_lbas > (U64_MAX / 2) ? ctx->total_lbas
+                                             : ctx->total_lbas * 2;
+    ctx->p2l_capacity = ftl_dump_next_pow2(target);
+    ctx->p2l = calloc((size_t)ctx->p2l_capacity, sizeof(*ctx->p2l));
+    if (!ctx->p2l) {
+        ctx->p2l_capacity = 0;
+        return HFSSS_ERR_NOMEM;
+    }
+
+    for (u64 lba = 0; lba < ctx->total_lbas; lba++) {
+        int ret;
+
+        if (!ctx->l2p[lba].valid || ctx->l2p[lba].ppn_raw == 0) {
+            continue;
+        }
+
+        ret = ftl_dump_p2l_insert(ctx, ctx->l2p[lba].ppn_raw, lba);
+        if (ret != HFSSS_OK) {
+            return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
+int ftl_dump_rebuild_p2l_lookup(struct ftl_dump_rebuild_ctx *ctx,
+                                u64 ppn_raw, u64 *lba_out)
+{
+    u64 start;
+
+    if (!ctx || !ctx->initialized || !ctx->p2l || !lba_out ||
+        ctx->p2l_capacity == 0 || ppn_raw == 0) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    start = ppn_raw & (ctx->p2l_capacity - 1);
+    for (u64 i = 0; i < ctx->p2l_capacity; i++) {
+        u64 idx = (start + i) & (ctx->p2l_capacity - 1);
+        struct ftl_dump_p2l_entry *entry = &ctx->p2l[idx];
+
+        if (!entry->valid) {
+            return HFSSS_ERR_NOENT;
+        }
+        if (entry->ppn_raw == ppn_raw) {
+            *lba_out = entry->lba;
+            return HFSSS_OK;
+        }
+    }
+
+    return HFSSS_ERR_NOENT;
 }
 
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,

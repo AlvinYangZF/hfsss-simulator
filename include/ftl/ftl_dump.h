@@ -142,9 +142,19 @@ struct ftl_dump_rebuild_entry {
     bool valid;
 };
 
+struct ftl_dump_p2l_entry {
+    u64 ppn_raw;
+    u64 lba;
+    bool valid;
+};
+
 struct ftl_dump_rebuild_ctx {
     struct ftl_dump_rebuild_entry *l2p;
+    struct ftl_dump_p2l_entry *p2l;
     u64 total_lbas;
+    u64 p2l_capacity;
+    u64 p2l_entries;
+    u64 p2l_collisions;
     u64 applied_records;
     u64 skipped_records;
     bool initialized;
@@ -192,6 +202,9 @@ int ftl_dump_rebuild_apply_trim_ranges(
     struct ftl_dump_rebuild_ctx *ctx,
     const struct ftl_dump_trim_range_record *records,
     u64 count);
+int ftl_dump_rebuild_p2l(struct ftl_dump_rebuild_ctx *ctx);
+int ftl_dump_rebuild_p2l_lookup(struct ftl_dump_rebuild_ctx *ctx,
+                                u64 ppn_raw, u64 *lba_out);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 

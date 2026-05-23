@@ -109,11 +109,29 @@ static void test_sb_journal_mirror_replay(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_p2l_rebuild_from_final_l2p(void)
+{
+    struct ftl_dump_rebuild_ctx rebuild;
+    u64 lba;
+
+    memset(&rebuild, 0, sizeof(rebuild));
+    assert(ftl_dump_rebuild_init(&rebuild, 128) == HFSSS_OK);
+    assert(ftl_dump_rebuild_force_set(&rebuild, 40, 0x4000, 10) == HFSSS_OK);
+    assert(ftl_dump_rebuild_force_set(&rebuild, 41, 0x4001, 11) == HFSSS_OK);
+    assert(ftl_dump_rebuild_p2l(&rebuild) == HFSSS_OK);
+    assert(ftl_dump_rebuild_p2l_lookup(&rebuild, 0x4000, &lba) == HFSSS_OK);
+    assert(lba == 40);
+    assert(ftl_dump_rebuild_p2l_lookup(&rebuild, 0x4001, &lba) == HFSSS_OK);
+    assert(lba == 41);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
     test_multilevel_map_page_rebuild();
     test_write_trim_log_sequence_ordering();
     test_sb_journal_mirror_replay();
+    test_p2l_rebuild_from_final_l2p();
     return 0;
 }
