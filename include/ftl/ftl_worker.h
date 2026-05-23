@@ -13,9 +13,15 @@
  */
 #define FTL_NUM_WORKERS 8
 
+enum ftl_worker_role {
+    FTL_WORKER_WRITE_TRIM = 0,
+    FTL_WORKER_READ       = 1,
+};
+
 /* FTL Worker Context — one per worker thread */
 struct ftl_worker {
     u32             worker_id;
+    enum ftl_worker_role role;
     pthread_t       thread;
     struct io_ring  request_ring;    /* SPSC: dispatch → worker */
     struct io_ring  completion_ring; /* SPSC: worker → dispatch */
@@ -34,6 +40,10 @@ struct ftl_mt_ctx {
     struct ftl_ctx     ftl;
     struct taa_ctx     taa;
     struct ftl_worker  workers[FTL_NUM_WORKERS];
+    u32                mutation_worker_id;
+    u32                read_worker_base;
+    u32                read_worker_count;
+    _Atomic u32        next_read_worker;
     bool               initialized;
 
     /* Background GC thread */
@@ -58,6 +68,10 @@ void ftl_mt_stop(struct ftl_mt_ctx *ctx);
 
 /* Async I/O submission (from NBD dispatch thread) */
 bool ftl_mt_submit(struct ftl_mt_ctx *ctx, const struct io_request *req);
+
+bool ftl_mt_select_worker_for_test(struct ftl_mt_ctx *ctx,
+                                   const struct io_request *req,
+                                   u32 *worker_id);
 
 /* Poll completions (from NBD dispatch thread) */
 bool ftl_mt_poll_completion(struct ftl_mt_ctx *ctx,

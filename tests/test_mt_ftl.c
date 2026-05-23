@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "ftl/ftl_worker.h"
+#include "ftl/ftl_debug.h"
 #include "ftl/die_dispatcher.h"
 #include "media/media.h"
 #include "hal/hal.h"
@@ -120,6 +121,87 @@ static void test_mt_init_start_stop(void)
 
     ftl_mt_stop(&env.mt);
     TEST_ASSERT(1, "ftl_mt_stop completes without hang");
+
+    teardown(&env);
+}
+
+static void test_mt_role_based_routing(void)
+{
+    printf("\n=== MT FTL Role-Based Routing ===\n");
+
+    struct test_env env;
+    memset(&env, 0, sizeof(env));
+
+    int ret = setup(&env);
+    TEST_ASSERT(ret == HFSSS_OK, "setup succeeds");
+
+    struct io_request req;
+    u32 wid = FTL_NUM_WORKERS;
+    bool ok;
+
+    memset(&req, 0, sizeof(req));
+    req.opcode = IO_OP_WRITE;
+    for (u64 lba = 0; lba < FTL_NUM_WORKERS * 2; lba++) {
+        req.lba = lba;
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid == 0, "WRITE routes to mutation worker");
+    }
+
+    req.opcode = IO_OP_TRIM;
+    for (u64 lba = 0; lba < FTL_NUM_WORKERS * 2; lba++) {
+        req.lba = lba;
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid == 0, "TRIM routes to mutation worker");
+    }
+
+    req.opcode = IO_OP_FLUSH;
+    req.lba = 7;
+    wid = FTL_NUM_WORKERS;
+    ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+    TEST_ASSERT(ok && wid == 0, "FLUSH routes to mutation worker");
+
+    u32 seen[FTL_NUM_WORKERS];
+    memset(seen, 0, sizeof(seen));
+    req.opcode = IO_OP_READ;
+    req.lba = 0;
+    for (u32 i = 0; i < (FTL_NUM_WORKERS - 1) * 2; i++) {
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid > 0 && wid < FTL_NUM_WORKERS,
+                    "READ routes to a read worker");
+        if (wid < FTL_NUM_WORKERS)
+            seen[wid]++;
+    }
+
+    TEST_ASSERT(seen[0] == 0, "mutation worker receives no READ selection");
+    for (u32 i = 1; i < FTL_NUM_WORKERS; i++) {
+        TEST_ASSERT(seen[i] > 0, "READ round-robin covers read worker");
+    }
+
+    teardown(&env);
+}
+
+static void test_mt_debug_snapshot(void)
+{
+    printf("\n=== MT FTL Debug Snapshot ===\n");
+
+    struct test_env env;
+    struct ftl_debug_snapshot snap;
+    memset(&env, 0, sizeof(env));
+    memset(&snap, 0, sizeof(snap));
+
+    int ret = setup(&env);
+    TEST_ASSERT(ret == HFSSS_OK, "setup succeeds");
+    TEST_ASSERT(ftl_debug_snapshot_mt(&env.mt, &snap) == HFSSS_OK,
+                "debug snapshot succeeds");
+    TEST_ASSERT(snap.mutation_worker_id == 0,
+                "debug snapshot reports mutation worker");
+    TEST_ASSERT(snap.read_worker_count == FTL_NUM_WORKERS - 1,
+                "debug snapshot reports read worker count");
+    TEST_ASSERT(snap.open_host_streams == 0,
+                "debug snapshot starts with no open host streams");
 
     teardown(&env);
 }
@@ -581,6 +663,8 @@ int main(void)
     printf("========================================\n");
 
     test_mt_init_start_stop();
+    test_mt_role_based_routing();
+    test_mt_debug_snapshot();
     test_mt_single_io();
     test_mt_multi_lba();
     test_host_read_vs_force_gc_wfq();

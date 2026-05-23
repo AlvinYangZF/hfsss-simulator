@@ -1,6 +1,8 @@
 #include "ftl/gc.h"
 #include "ftl/data_superblock.h"
 #include "ftl/die_dispatcher.h"
+#include "ftl/ftl_map.h"
+#include "ftl/ftl_map_log.h"
 #include "ftl/taa.h"
 #include "hal/hal.h"
 #include "media/nand.h"
@@ -241,6 +243,28 @@ void gc_attach_dsb(struct gc_ctx *ctx, struct ftl_dsb_mgr *dsb_mgr,
     mutex_lock(&ctx->lock, 0);
     ctx->dsb_mgr = dsb_mgr;
     ctx->gc_open_dsb = gc_open_dsb;
+    mutex_unlock(&ctx->lock);
+}
+
+void gc_attach_runtime_map(struct gc_ctx *ctx, struct ftl_map_ctx *runtime_map)
+{
+    if (!ctx) {
+        return;
+    }
+
+    mutex_lock(&ctx->lock, 0);
+    ctx->runtime_map = runtime_map;
+    mutex_unlock(&ctx->lock);
+}
+
+void gc_attach_map_log(struct gc_ctx *ctx, struct ftl_map_log *map_log)
+{
+    if (!ctx) {
+        return;
+    }
+
+    mutex_lock(&ctx->lock, 0);
+    ctx->map_log = map_log;
     mutex_unlock(&ctx->lock);
 }
 
@@ -669,6 +693,9 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                     dsb_unmark_gc(ctx->dsb_mgr, victim);
                     goto out_free;
                 }
+                if (ctx->runtime_map) {
+                    (void)ftl_map_trim(ctx->runtime_map, lba, NULL);
+                }
                 taa_remove(taa, lba);
                 dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
                 continue;
@@ -700,6 +727,9 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                     block_mark_closed(block_mgr, target.block);
                 }
                 dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                if (ctx->runtime_map) {
+                    (void)ftl_map_trim(ctx->runtime_map, lba, NULL);
+                }
                 taa_remove(taa, lba);
                 dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
                 continue;
@@ -712,12 +742,25 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                 goto out_free;
             }
 
+            if (ctx->runtime_map) {
+                ret = ftl_map_update_if_equal(ctx->runtime_map, lba, src_ppn,
+                                              target.ppn, &reloc_installed);
+                if (ret != HFSSS_OK) {
+                    dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
+            }
+            bool taa_reloc_installed = false;
             ret = taa_update_if_equal(taa, lba, src_ppn, target.ppn,
-                                      &reloc_installed);
+                                      &taa_reloc_installed);
             if (ret != HFSSS_OK) {
                 dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
                 dsb_unmark_gc(ctx->dsb_mgr, victim);
                 goto out_free;
+            }
+            if (!ctx->runtime_map) {
+                reloc_installed = taa_reloc_installed;
             }
 
             if (reloc_installed) {
@@ -727,10 +770,20 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                     dsb_unmark_gc(ctx->dsb_mgr, victim);
                     goto out_free;
                 }
+                if (ctx->map_log) {
+                    (void)ftl_map_log_append(ctx->map_log,
+                                             FTL_MAP_LOG_GC_REMAP, lba,
+                                             src_ppn, target.ppn, NULL);
+                }
                 dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
                 moved++;
             } else {
                 dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                if (ctx->map_log) {
+                    (void)ftl_map_log_append(ctx->map_log,
+                                             FTL_MAP_LOG_GC_SKIP, lba,
+                                             src_ppn, target.ppn, NULL);
+                }
             }
         }
     }
@@ -917,6 +970,9 @@ int gc_run_mt(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                 reloc_aborted = true;
                 break;
             }
+            if (ctx->runtime_map) {
+                (void)ftl_map_trim(ctx->runtime_map, lba, NULL);
+            }
             taa_remove(taa, lba);
             continue;
         }
@@ -970,6 +1026,9 @@ int gc_run_mt(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                 reloc_aborted = true;
                 break;
             }
+            if (ctx->runtime_map) {
+                (void)ftl_map_trim(ctx->runtime_map, lba, NULL);
+            }
             taa_remove(taa, lba);
             ctx->dst_page++;
             continue;
@@ -994,14 +1053,33 @@ int gc_run_mt(struct gc_ctx *ctx, struct block_mgr *block_mgr,
          * and will be reclaimed on the next GC pass over dst_block.
          */
         bool reloc_installed = false;
-        taa_update_if_equal(taa, lba, src_ppn, dst_ppn, &reloc_installed);
+        if (ctx->runtime_map) {
+            ftl_map_update_if_equal(ctx->runtime_map, lba, src_ppn,
+                                    dst_ppn, &reloc_installed);
+        }
+        bool taa_reloc_installed = false;
+        taa_update_if_equal(taa, lba, src_ppn, dst_ppn,
+                            &taa_reloc_installed);
+        if (!ctx->runtime_map) {
+            reloc_installed = taa_reloc_installed;
+        }
 
         ctx->dst_page++;
 
         if (!reloc_installed) {
+            if (ctx->map_log) {
+                (void)ftl_map_log_append(ctx->map_log,
+                                         FTL_MAP_LOG_GC_SKIP, lba,
+                                         src_ppn, dst_ppn, NULL);
+            }
             continue;
         }
 
+        if (ctx->map_log) {
+            (void)ftl_map_log_append(ctx->map_log,
+                                     FTL_MAP_LOG_GC_REMAP, lba,
+                                     src_ppn, dst_ppn, NULL);
+        }
         atomic_fetch_add_explicit(&ctx->dst_block->valid_page_count, 1,
                                   memory_order_relaxed);
         moved++;
