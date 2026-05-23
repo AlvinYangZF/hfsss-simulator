@@ -111,6 +111,28 @@ static int ftl_dump_p2l_insert(struct ftl_dump_rebuild_ctx *ctx,
     return HFSSS_ERR_NOSPC;
 }
 
+static int ftl_dump_rebuild_fill_report(struct ftl_dump_rebuild_ctx *ctx,
+                                        struct ftl_dump_rebuild_report *report)
+{
+    if (!ctx || !ctx->initialized || !report) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    memset(report, 0, sizeof(*report));
+    for (u64 i = 0; i < ctx->total_lbas; i++) {
+        if (ctx->l2p[i].valid) {
+            report->l2p_valid++;
+        } else if (ctx->l2p[i].sequence != 0) {
+            report->l2p_trimmed++;
+        }
+    }
+    report->applied_records = ctx->applied_records;
+    report->skipped_records = ctx->skipped_records;
+    report->p2l_entries = ctx->p2l_entries;
+    report->p2l_collisions = ctx->p2l_collisions;
+    return HFSSS_OK;
+}
+
 int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
                          u64 total_lbas, u64 page_size,
                          u64 snapshot_sequence)
@@ -614,6 +636,41 @@ int ftl_dump_rebuild_p2l_lookup(struct ftl_dump_rebuild_ctx *ctx,
     }
 
     return HFSSS_ERR_NOENT;
+}
+
+int ftl_dump_rebuild_compare_p2l_debug(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_p2l_debug_record *records,
+    u64 count,
+    struct ftl_dump_rebuild_report *report)
+{
+    int ret;
+
+    if (!ctx || !ctx->initialized || (!records && count != 0) || !report) {
+        return HFSSS_ERR_INVAL;
+    }
+    if (!ctx->p2l) {
+        ret = ftl_dump_rebuild_p2l(ctx);
+        if (ret != HFSSS_OK) {
+            return ret;
+        }
+    }
+
+    ret = ftl_dump_rebuild_fill_report(ctx, report);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+
+    for (u64 i = 0; i < count; i++) {
+        u64 lba = 0;
+
+        ret = ftl_dump_rebuild_p2l_lookup(ctx, records[i].ppn_raw, &lba);
+        if (ret != HFSSS_OK || lba != records[i].lba) {
+            report->p2l_debug_mismatches++;
+        }
+    }
+
+    return HFSSS_OK;
 }
 
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,

@@ -126,6 +126,29 @@ static void test_p2l_rebuild_from_final_l2p(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_p2l_debug_mismatch_is_reported_not_applied(void)
+{
+    struct ftl_dump_rebuild_ctx rebuild;
+    struct ftl_dump_p2l_debug_record dbg;
+    struct ftl_dump_rebuild_report report;
+    u64 lba;
+
+    memset(&rebuild, 0, sizeof(rebuild));
+    memset(&dbg, 0, sizeof(dbg));
+    memset(&report, 0, sizeof(report));
+    dbg.ppn_raw = 0x5000;
+    dbg.lba = 99;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 128) == HFSSS_OK);
+    assert(ftl_dump_rebuild_force_set(&rebuild, 50, 0x5000, 10) == HFSSS_OK);
+    assert(ftl_dump_rebuild_p2l(&rebuild) == HFSSS_OK);
+    assert(ftl_dump_rebuild_compare_p2l_debug(&rebuild, &dbg, 1, &report) == HFSSS_OK);
+    assert(report.p2l_debug_mismatches == 1);
+    assert(ftl_dump_rebuild_p2l_lookup(&rebuild, 0x5000, &lba) == HFSSS_OK);
+    assert(lba == 50);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
@@ -133,5 +156,6 @@ int main(void)
     test_write_trim_log_sequence_ordering();
     test_sb_journal_mirror_replay();
     test_p2l_rebuild_from_final_l2p();
+    test_p2l_debug_mismatch_is_reported_not_applied();
     return 0;
 }
