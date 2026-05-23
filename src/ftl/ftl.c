@@ -166,17 +166,24 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
                 block_mark_closed(&ctx->block_mgr, target.block);
             }
         }
-        dsb_abort_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
         return ret;
     }
 
-    /* Update L2P mapping */
+    ret = dsb_account_write(&ctx->dsb_mgr, &target);
+    if (ret != HFSSS_OK) {
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        return ret;
+    }
+
+    /* Update L2P mapping after DSB accounting is visible. */
     ret = mapping_update(&ctx->mapping, lba, ppn, NULL);
     if (ret != HFSSS_OK) {
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
         return ret;
     }
 
-    ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    ret = dsb_publish_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     if (ret != HFSSS_OK) {
         return ret;
     }
@@ -560,6 +567,11 @@ int ftl_write(struct ftl_ctx *ctx, u64 lba, u32 len, const void *data)
 
     /* Calculate number of pages */
     pages = (len + ctx->config.page_size - 1) / ctx->config.page_size;
+    if (pages > 0 &&
+        (lba >= ctx->config.total_lbas ||
+         pages > ctx->config.total_lbas - lba)) {
+        return HFSSS_ERR_INVAL;
+    }
 
     mutex_lock(&ctx->lock, 0);
 
@@ -823,22 +835,30 @@ static int ftl_dsb_gc_run(struct ftl_ctx *ctx)
                 } else {
                     block_mark_closed(&ctx->block_mgr, target.block);
                 }
-                dsb_abort_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
+                dsb_cancel_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
                 mapping_remove(&ctx->mapping, lba);
                 dsb_mark_ppn_invalid(&ctx->dsb_mgr, src_ppn);
                 continue;
             }
 
-            ret = mapping_update(&ctx->mapping, lba, target.ppn, NULL);
+            ret = dsb_account_write(&ctx->dsb_mgr, &target);
             if (ret != HFSSS_OK) {
-                dsb_abort_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
+                dsb_cancel_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
                 free(page_buf);
                 dsb_unmark_gc(&ctx->dsb_mgr, victim);
                 goto out_stats;
             }
 
-            ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->gc_open_dsb,
-                                   &target);
+            ret = mapping_update(&ctx->mapping, lba, target.ppn, NULL);
+            if (ret != HFSSS_OK) {
+                dsb_cancel_write(&ctx->dsb_mgr, &ctx->gc_open_dsb, &target);
+                free(page_buf);
+                dsb_unmark_gc(&ctx->dsb_mgr, victim);
+                goto out_stats;
+            }
+
+            ret = dsb_publish_write(&ctx->dsb_mgr, &ctx->gc_open_dsb,
+                                    &target);
             if (ret != HFSSS_OK) {
                 free(page_buf);
                 dsb_unmark_gc(&ctx->dsb_mgr, victim);
@@ -1012,6 +1032,11 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                      (unsigned long long)lba, HFSSS_ERR_INVAL);
         return HFSSS_ERR_INVAL;
     }
+    if (lba >= ctx->config.total_lbas || lba >= taa->total_lbas) {
+        IO_ERR_TRACE("L=ftl_write_page_mt site=oob-lba lba=%llu rc=%d",
+                     (unsigned long long)lba, HFSSS_ERR_INVAL);
+        return HFSSS_ERR_INVAL;
+    }
 
     old_ppn.raw = 0;
     had_old = taa_lookup(taa, lba, &old_ppn) == HFSSS_OK;
@@ -1094,21 +1119,28 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                 block_mark_closed(&ctx->block_mgr, target.block);
             }
         }
-        if (ret != HFSSS_ERR_BUSY && ret != HFSSS_ERR_AGAIN) {
-            dsb_abort_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
-        }
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
         return ret;
     }
 
-    /* Update L2P mapping via TAA (shard-locked, not global lock) */
+    ret = dsb_account_write(&ctx->dsb_mgr, &target);
+    if (ret != HFSSS_OK) {
+        IO_ERR_TRACE("L=ftl_write_page_mt site=account-dsb lba=%llu rc=%d",
+                     (unsigned long long)lba, ret);
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        return ret;
+    }
+
+    /* Update L2P mapping via TAA after DSB accounting is visible. */
     ret = taa_update(taa, lba, ppn, NULL);
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=taa-update lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
+        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
         return ret;
     }
 
-    ret = dsb_commit_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    ret = dsb_publish_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=commit-dsb lba=%llu rc=%d",
                      (unsigned long long)lba, ret);

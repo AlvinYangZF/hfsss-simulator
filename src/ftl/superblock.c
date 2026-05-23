@@ -179,6 +179,8 @@ static void sb_dsb_reset_group(struct ftl_data_superblock *dsb)
     dsb->pages_per_member = 0;
     atomic_store_explicit(&dsb->valid_pages, 0, memory_order_relaxed);
     atomic_store_explicit(&dsb->invalid_pages, 0, memory_order_relaxed);
+    atomic_store_explicit(&dsb->pending_writes, 0, memory_order_relaxed);
+    dsb->seal_requested = false;
     dsb->erase_count_min = 0;
     dsb->erase_count_max = 0;
     dsb->last_write_ts = 0;
@@ -446,6 +448,9 @@ static int sb_dsb_restore_from_buffer(struct ftl_dsb_mgr *mgr,
                               memory_order_relaxed);
         atomic_store_explicit(&dsb->invalid_pages, rec.invalid_pages,
                               memory_order_relaxed);
+        atomic_store_explicit(&dsb->pending_writes, 0,
+                              memory_order_relaxed);
+        dsb->seal_requested = false;
         dsb->erase_count_min = rec.erase_count_min;
         dsb->erase_count_max = rec.erase_count_max;
         dsb->last_write_ts = rec.last_write_ts;
@@ -512,6 +517,9 @@ static void sb_dsb_rebuild_live_counts(struct ftl_dsb_mgr *mgr,
                               memory_order_relaxed);
         atomic_store_explicit(&mgr->groups[i].invalid_pages, 0,
                               memory_order_relaxed);
+        atomic_store_explicit(&mgr->groups[i].pending_writes, 0,
+                              memory_order_relaxed);
+        mgr->groups[i].seal_requested = false;
     }
 
     for (i = 0; i < mapping->l2p_size; i++) {

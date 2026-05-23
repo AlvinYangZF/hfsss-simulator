@@ -46,6 +46,8 @@ struct ftl_data_superblock {
     u32 pages_per_member;
     _Atomic u64 valid_pages;
     _Atomic u64 invalid_pages;
+    _Atomic u64 pending_writes;
+    bool seal_requested;
     u64 erase_count_min;
     u64 erase_count_max;
     u64 last_write_ts;
@@ -60,6 +62,7 @@ struct ftl_dsb_write_target {
     u32 member_index;
     u32 page;
     bool close_after_commit;
+    bool accounted;
 };
 
 struct ftl_dsb_mgr {
@@ -90,6 +93,14 @@ struct ftl_data_superblock *dsb_alloc_open(struct ftl_dsb_mgr *mgr);
 int dsb_reserve_write(struct ftl_dsb_mgr *mgr,
                       struct ftl_data_superblock **open_dsb,
                       struct ftl_dsb_write_target *target);
+int dsb_account_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_dsb_write_target *target);
+int dsb_publish_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_data_superblock **open_dsb,
+                      const struct ftl_dsb_write_target *target);
+int dsb_cancel_write(struct ftl_dsb_mgr *mgr,
+                     struct ftl_data_superblock **open_dsb,
+                     const struct ftl_dsb_write_target *target);
 int dsb_commit_write(struct ftl_dsb_mgr *mgr,
                      struct ftl_data_superblock **open_dsb,
                      const struct ftl_dsb_write_target *target);

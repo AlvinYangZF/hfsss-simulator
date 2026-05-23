@@ -98,6 +98,8 @@ static void dsb_reset_group(struct ftl_data_superblock *dsb)
     dsb->pages_per_member = 0;
     dsb_count_store(&dsb->valid_pages, 0);
     dsb_count_store(&dsb->invalid_pages, 0);
+    dsb_count_store(&dsb->pending_writes, 0);
+    dsb->seal_requested = false;
     dsb->erase_count_min = 0;
     dsb->erase_count_max = 0;
     dsb->last_write_ts = 0;
@@ -314,8 +316,33 @@ static bool dsb_can_accept_write(const struct ftl_data_superblock *dsb)
 {
     return dsb &&
            dsb->state == FTL_DSB_OPEN &&
+           !dsb->seal_requested &&
            dsb->data_member_count > 0 &&
            dsb->write_row < dsb->pages_per_member;
+}
+
+static int dsb_close_if_drained(struct ftl_dsb_mgr *mgr,
+                                struct ftl_data_superblock **open_dsb,
+                                struct ftl_data_superblock *dsb)
+{
+    if (!mgr || !dsb) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    if (dsb_count_load(&dsb->pending_writes) > 0) {
+        return HFSSS_OK;
+    }
+
+    if (open_dsb && *open_dsb == dsb && !dsb_can_accept_write(dsb)) {
+        *open_dsb = NULL;
+    }
+
+    if (dsb->state == FTL_DSB_OPEN &&
+        (dsb->seal_requested || !dsb_can_accept_write(dsb))) {
+        return dsb_close(mgr, dsb);
+    }
+
+    return HFSSS_OK;
 }
 
 static union ppn dsb_member_ppn(const struct ftl_dsb_member *member, u32 page)
@@ -359,7 +386,7 @@ int dsb_reserve_write(struct ftl_dsb_mgr *mgr,
                 if (ret != HFSSS_OK && ret != HFSSS_ERR_INVAL) {
                     return ret;
                 }
-                if (*open_dsb == dsb) {
+                if (*open_dsb == dsb && !dsb_can_accept_write(dsb)) {
                     *open_dsb = NULL;
                 }
             }
@@ -414,21 +441,26 @@ int dsb_reserve_write(struct ftl_dsb_mgr *mgr,
         }
         dsb->write_member = member_index;
         target->close_after_commit = dsb->write_row >= dsb->pages_per_member;
+        if (target->close_after_commit) {
+            dsb->seal_requested = true;
+        }
+        dsb_count_inc(&dsb->pending_writes);
         mutex_unlock(&mgr->lock);
         return HFSSS_OK;
     }
 }
 
-int dsb_commit_write(struct ftl_dsb_mgr *mgr,
-                     struct ftl_data_superblock **open_dsb,
-                     const struct ftl_dsb_write_target *target)
+int dsb_account_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_dsb_write_target *target)
 {
     u64 now;
-    int ret;
 
-    if (!mgr || !open_dsb || !target ||
+    if (!mgr || !target ||
         !target->dsb || !target->block || !mgr->enabled) {
         return HFSSS_ERR_INVAL;
+    }
+    if (target->accounted) {
+        return HFSSS_OK;
     }
 
     now = get_time_ns();
@@ -437,30 +469,39 @@ int dsb_commit_write(struct ftl_dsb_mgr *mgr,
     target->block->last_write_ts = now;
     target->dsb->last_write_ts = now;
     dsb_count_inc(&target->dsb->valid_pages);
-
-    if (!target->close_after_commit) {
-        return HFSSS_OK;
-    }
-
-    if (target->dsb->state == FTL_DSB_OPEN) {
-        ret = dsb_close(mgr, target->dsb);
-        if (ret != HFSSS_OK && ret != HFSSS_ERR_INVAL) {
-            return ret;
-        }
-    }
-    if (*open_dsb == target->dsb && target->dsb->state != FTL_DSB_OPEN) {
-        *open_dsb = NULL;
-    }
+    target->accounted = true;
 
     return HFSSS_OK;
 }
 
-int dsb_abort_write(struct ftl_dsb_mgr *mgr,
-                    struct ftl_data_superblock **open_dsb,
-                    const struct ftl_dsb_write_target *target)
+int dsb_publish_write(struct ftl_dsb_mgr *mgr,
+                      struct ftl_data_superblock **open_dsb,
+                      const struct ftl_dsb_write_target *target)
+{
+    if (!mgr || !open_dsb || !target ||
+        !target->dsb || !target->block || !mgr->enabled ||
+        !target->accounted) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    dsb_count_dec_if_nonzero(&target->dsb->pending_writes);
+    if (target->close_after_commit) {
+        target->dsb->seal_requested = true;
+    }
+    if (*open_dsb == target->dsb && !dsb_can_accept_write(target->dsb)) {
+        *open_dsb = NULL;
+    }
+
+    return dsb_close_if_drained(mgr, open_dsb, target->dsb);
+}
+
+int dsb_cancel_write(struct ftl_dsb_mgr *mgr,
+                     struct ftl_data_superblock **open_dsb,
+                     const struct ftl_dsb_write_target *target)
 {
     struct ftl_data_superblock *dsb;
-    bool has_live_pages;
+    bool has_pages;
+    u64 pending;
 
     if (!mgr || !open_dsb || !target || !target->dsb || !mgr->enabled) {
         return HFSSS_ERR_INVAL;
@@ -474,14 +515,40 @@ int dsb_abort_write(struct ftl_dsb_mgr *mgr,
         target->block->state == FTL_BLOCK_BAD) {
         dsb_deactivate_member(&dsb->members[target->member_index]);
     }
-    has_live_pages = dsb_count_load(&dsb->valid_pages) > 0;
+    dsb_count_dec_if_nonzero(&dsb->pending_writes);
+    pending = dsb_count_load(&dsb->pending_writes);
     mutex_unlock(&mgr->lock);
+
+    if (target->accounted) {
+        dsb_mark_ppn_invalid(mgr, target->ppn);
+    }
+
+    if (pending > 0) {
+        if (!target->accounted || target->close_after_commit) {
+            dsb->seal_requested = true;
+        }
+        return HFSSS_OK;
+    }
+
+    if (target->accounted) {
+        if (target->close_after_commit || dsb->seal_requested ||
+            !dsb_can_accept_write(dsb)) {
+            if (*open_dsb == dsb && !dsb_can_accept_write(dsb)) {
+                *open_dsb = NULL;
+            }
+            return dsb_close_if_drained(mgr, open_dsb, dsb);
+        }
+        return HFSSS_OK;
+    }
 
     if (*open_dsb == dsb) {
         *open_dsb = NULL;
     }
 
-    if (has_live_pages) {
+    has_pages = dsb_count_load(&dsb->valid_pages) > 0 ||
+                dsb_count_load(&dsb->invalid_pages) > 0;
+    if (has_pages) {
+        dsb->seal_requested = true;
         if (dsb->state == FTL_DSB_OPEN) {
             return dsb_close(mgr, dsb);
         }
@@ -489,6 +556,32 @@ int dsb_abort_write(struct ftl_dsb_mgr *mgr,
     }
 
     return dsb_free(mgr, dsb);
+}
+
+int dsb_commit_write(struct ftl_dsb_mgr *mgr,
+                     struct ftl_data_superblock **open_dsb,
+                     const struct ftl_dsb_write_target *target)
+{
+    struct ftl_dsb_write_target tmp;
+    int ret;
+
+    if (!target) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    tmp = *target;
+    ret = dsb_account_write(mgr, &tmp);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+    return dsb_publish_write(mgr, open_dsb, &tmp);
+}
+
+int dsb_abort_write(struct ftl_dsb_mgr *mgr,
+                    struct ftl_data_superblock **open_dsb,
+                    const struct ftl_dsb_write_target *target)
+{
+    return dsb_cancel_write(mgr, open_dsb, target);
 }
 
 int dsb_close(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
@@ -507,6 +600,11 @@ int dsb_close(struct ftl_dsb_mgr *mgr, struct ftl_data_superblock *dsb)
     if (dsb->state != FTL_DSB_OPEN) {
         mutex_unlock(&mgr->lock);
         return HFSSS_ERR_INVAL;
+    }
+    if (dsb_count_load(&dsb->pending_writes) > 0) {
+        dsb->seal_requested = true;
+        mutex_unlock(&mgr->lock);
+        return HFSSS_OK;
     }
     dsb_list_remove(&mgr->open_list, dsb);
     dsb->state = FTL_DSB_CLOSED;
@@ -648,6 +746,9 @@ struct ftl_data_superblock *dsb_find_victim(struct ftl_dsb_mgr *mgr,
             u64 erase = dsb->erase_count_min + 1;
             u64 score = (valid + 1) * erase;
 
+            if (dsb_count_load(&dsb->pending_writes) > 0) {
+                continue;
+            }
             if (!victim || score < best_score) {
                 victim = dsb;
                 best_score = score;
@@ -657,6 +758,9 @@ struct ftl_data_superblock *dsb_find_victim(struct ftl_dsb_mgr *mgr,
     case GC_POLICY_FIFO:
         best_score = U64_MAX;
         for (dsb = mgr->closed_list; dsb != NULL; dsb = dsb->next) {
+            if (dsb_count_load(&dsb->pending_writes) > 0) {
+                continue;
+            }
             if (!victim || dsb->last_write_ts < best_score) {
                 victim = dsb;
                 best_score = dsb->last_write_ts;
@@ -674,6 +778,9 @@ struct ftl_data_superblock *dsb_find_victim(struct ftl_dsb_mgr *mgr,
             u64 victim_total = victim_valid + victim_invalid;
             bool better;
 
+            if (dsb_count_load(&dsb->pending_writes) > 0) {
+                continue;
+            }
             if (!victim) {
                 victim = dsb;
                 continue;

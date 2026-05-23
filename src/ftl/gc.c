@@ -690,7 +690,7 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                                            page_buf, spare_buf);
             if (ret != HFSSS_OK) {
                 if (gc_transient_submit_error(ret)) {
-                    dsb_abort_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                    dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
                     dsb_unmark_gc(ctx->dsb_mgr, victim);
                     goto out_free;
                 }
@@ -699,25 +699,38 @@ static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
                 } else {
                     block_mark_closed(block_mgr, target.block);
                 }
-                dsb_abort_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
                 taa_remove(taa, lba);
                 dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
                 continue;
             }
 
-            taa_update_if_equal(taa, lba, src_ppn, target.ppn,
-                                &reloc_installed);
-            ret = dsb_commit_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+            ret = dsb_account_write(ctx->dsb_mgr, &target);
             if (ret != HFSSS_OK) {
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                dsb_unmark_gc(ctx->dsb_mgr, victim);
+                goto out_free;
+            }
+
+            ret = taa_update_if_equal(taa, lba, src_ppn, target.ppn,
+                                      &reloc_installed);
+            if (ret != HFSSS_OK) {
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
                 dsb_unmark_gc(ctx->dsb_mgr, victim);
                 goto out_free;
             }
 
             if (reloc_installed) {
+                ret = dsb_publish_write(ctx->dsb_mgr, ctx->gc_open_dsb,
+                                        &target);
+                if (ret != HFSSS_OK) {
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
                 dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
                 moved++;
             } else {
-                dsb_mark_ppn_invalid(ctx->dsb_mgr, target.ppn);
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
             }
         }
     }

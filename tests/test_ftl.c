@@ -1508,6 +1508,90 @@ static void test_ftl_dsb_write_placement_and_accounting(void)
     media_cleanup(&media_ctx);
 }
 
+static void test_ftl_write_rejects_out_of_range_before_dsb_reserve(void)
+{
+    struct media_config media_config;
+    struct media_ctx media_ctx;
+    struct hal_nand_dev nand_dev;
+    struct hal_ctx hal_ctx;
+    struct ftl_ctx ftl_ctx;
+    struct ftl_config ftl_config;
+    u8 write_data[4096];
+    u64 free_before;
+    int ret;
+
+    printf("\n=== FTL write range validation before DSB reserve ===\n");
+
+    memset(&media_config, 0, sizeof(media_config));
+    media_config.channel_count = 1;
+    media_config.chips_per_channel = 1;
+    media_config.dies_per_chip = 1;
+    media_config.planes_per_die = 1;
+    media_config.blocks_per_plane = 8;
+    media_config.pages_per_block = 4;
+    media_config.page_size = sizeof(write_data);
+    media_config.spare_size = 64;
+    media_config.nand_type = NAND_TYPE_TLC;
+
+    ret = media_init(&media_ctx, &media_config);
+    TEST_ASSERT(ret == HFSSS_OK, "oob-write: media_init succeeds");
+    ret = hal_nand_dev_init(&nand_dev, media_config.channel_count,
+                            media_config.chips_per_channel,
+                            media_config.dies_per_chip,
+                            media_config.planes_per_die,
+                            media_config.blocks_per_plane,
+                            media_config.pages_per_block,
+                            media_config.page_size,
+                            media_config.spare_size,
+                            &media_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "oob-write: hal_nand_dev_init succeeds");
+    ret = hal_init(&hal_ctx, &nand_dev);
+    TEST_ASSERT(ret == HFSSS_OK, "oob-write: hal_init succeeds");
+
+    memset(&ftl_config, 0, sizeof(ftl_config));
+    ftl_config.total_lbas = 4;
+    ftl_config.page_size = media_config.page_size;
+    ftl_config.pages_per_block = media_config.pages_per_block;
+    ftl_config.blocks_per_plane = media_config.blocks_per_plane;
+    ftl_config.planes_per_die = media_config.planes_per_die;
+    ftl_config.dies_per_chip = media_config.dies_per_chip;
+    ftl_config.chips_per_channel = media_config.chips_per_channel;
+    ftl_config.channel_count = media_config.channel_count;
+    ftl_config.op_ratio = 10;
+    ftl_config.gc_policy = GC_POLICY_GREEDY;
+    ftl_config.gc_threshold = 1;
+    ftl_config.gc_hiwater = 2;
+    ftl_config.gc_lowater = 0;
+
+    ret = ftl_init(&ftl_ctx, &ftl_config, &hal_ctx);
+    TEST_ASSERT(ret == HFSSS_OK, "oob-write: ftl_init succeeds");
+    free_before = block_get_free_count(&ftl_ctx.block_mgr);
+
+    memset(write_data, 0x5A, sizeof(write_data));
+    ret = ftl_write(&ftl_ctx, ftl_config.total_lbas,
+                    sizeof(write_data), write_data);
+    TEST_ASSERT(ret == HFSSS_ERR_INVAL,
+                "oob-write: write at total_lbas is rejected");
+    TEST_ASSERT(ftl_ctx.host_open_dsb == NULL,
+                "oob-write: invalid write does not open a host DSB");
+    TEST_ASSERT(block_get_free_count(&ftl_ctx.block_mgr) == free_before,
+                "oob-write: invalid write does not reserve blocks");
+
+    ret = ftl_write(&ftl_ctx, ftl_config.total_lbas - 1,
+                    sizeof(write_data) * 2, write_data);
+    TEST_ASSERT(ret == HFSSS_ERR_INVAL,
+                "oob-write: write extending past total_lbas is rejected");
+    TEST_ASSERT(ftl_ctx.host_open_dsb == NULL,
+                "oob-write: spanning invalid write does not open a host DSB");
+    TEST_ASSERT(block_get_free_count(&ftl_ctx.block_mgr) == free_before,
+                "oob-write: spanning invalid write does not reserve blocks");
+
+    ftl_cleanup(&ftl_ctx);
+    hal_cleanup(&hal_ctx);
+    hal_nand_dev_cleanup(&nand_dev);
+    media_cleanup(&media_ctx);
+}
+
 /* Main */
 int main(void)
 {
@@ -1534,6 +1618,7 @@ int main(void)
     test_ecc_direct_paths();
     test_wear_level_direct_paths();
     test_ftl_dsb_write_placement_and_accounting();
+    test_ftl_write_rejects_out_of_range_before_dsb_reserve();
 
     printf("\n========================================\n");
     printf("Test Summary\n");

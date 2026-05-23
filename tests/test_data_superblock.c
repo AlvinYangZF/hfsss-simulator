@@ -368,6 +368,154 @@ static void test_dsb_write_cursor_stripes_across_members(void)
     block_mgr_cleanup(&blocks);
 }
 
+static void test_dsb_pending_write_hides_full_group_from_gc(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *open = NULL;
+    struct ftl_data_superblock *full = NULL;
+    struct ftl_dsb_write_target targets[FTL_DSB_MAX_MEMBERS];
+    struct ftl_dsb_write_target next;
+    int rc;
+
+    printf("\n=== data_superblock: pending full group is not a GC victim ===\n");
+
+    cfg.pages_per_block = 1;
+    cfg.blocks_per_plane = 2;
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "pending-full: block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "pending-full: dsb_mgr_init succeeds");
+
+    for (u32 i = 0; i < mgr.target_width; i++) {
+        memset(&targets[i], 0, sizeof(targets[i]));
+        TEST_ASSERT(dsb_reserve_write(&mgr, &open, &targets[i]) == HFSSS_OK,
+                    "pending-full: reserve succeeds");
+        TEST_ASSERT(dsb_account_write(&mgr, &targets[i]) == HFSSS_OK,
+                    "pending-full: account succeeds before publish");
+        if (i + 1 < mgr.target_width) {
+            TEST_ASSERT(dsb_publish_write(&mgr, &open, &targets[i]) == HFSSS_OK,
+                        "pending-full: publish non-final write succeeds");
+        } else {
+            full = targets[i].dsb;
+        }
+    }
+
+    TEST_ASSERT(full != NULL, "pending-full: captured full DSB");
+    if (full) {
+        TEST_ASSERT(atomic_load(&full->pending_writes) == 1,
+                    "pending-full: final write remains pending");
+        TEST_ASSERT(full->seal_requested == true,
+                    "pending-full: full DSB is sealed but not closed");
+        TEST_ASSERT(full->state == FTL_DSB_OPEN,
+                    "pending-full: pending DSB stays OPEN");
+        TEST_ASSERT(dsb_find_victim(&mgr, GC_POLICY_GREEDY) != full,
+                    "pending-full: pending DSB is not a GC victim");
+    }
+
+    memset(&next, 0, sizeof(next));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &next) == HFSSS_OK,
+                "pending-full: reserve opens a replacement DSB");
+    TEST_ASSERT(full && next.dsb != full,
+                "pending-full: replacement reserve does not reuse sealing DSB");
+    TEST_ASSERT(dsb_account_write(&mgr, &next) == HFSSS_OK,
+                "pending-full: replacement account succeeds");
+    TEST_ASSERT(dsb_publish_write(&mgr, &open, &next) == HFSSS_OK,
+                "pending-full: replacement publish succeeds");
+
+    if (full) {
+        TEST_ASSERT(dsb_publish_write(&mgr, &open,
+                                      &targets[mgr.target_width - 1]) == HFSSS_OK,
+                    "pending-full: publishing final write succeeds");
+        TEST_ASSERT(atomic_load(&full->pending_writes) == 0,
+                    "pending-full: final publish clears pending");
+        TEST_ASSERT(full->state == FTL_DSB_CLOSED,
+                    "pending-full: sealed DSB closes after pending drains");
+        TEST_ASSERT(dsb_find_victim(&mgr, GC_POLICY_GREEDY) == full,
+                    "pending-full: drained DSB becomes a GC victim");
+        TEST_ASSERT(dsb_free(&mgr, full) == HFSSS_OK,
+                    "pending-full: free full DSB succeeds");
+    }
+    if (next.dsb && next.dsb->state != FTL_DSB_FREE) {
+        TEST_ASSERT(dsb_free(&mgr, next.dsb) == HFSSS_OK,
+                    "pending-full: free replacement DSB succeeds");
+    }
+
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
+static void test_dsb_cancel_write_drains_pending_without_leaks(void)
+{
+    struct ftl_config cfg = make_cfg();
+    struct block_mgr blocks;
+    struct ftl_dsb_mgr mgr;
+    struct ftl_data_superblock *open = NULL;
+    struct ftl_dsb_write_target target;
+    struct ftl_data_superblock *dsb;
+    int rc;
+
+    printf("\n=== data_superblock: cancel drains pending reservations ===\n");
+
+    rc = block_mgr_init(&blocks, cfg.channel_count, cfg.chips_per_channel,
+                        cfg.dies_per_chip, cfg.planes_per_die,
+                        cfg.blocks_per_plane);
+    TEST_ASSERT(rc == HFSSS_OK, "cancel-pending: block_mgr_init succeeds");
+    rc = dsb_mgr_init(&mgr, &cfg, &blocks);
+    TEST_ASSERT(rc == HFSSS_OK, "cancel-pending: dsb_mgr_init succeeds");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                "cancel-pending: reserve succeeds");
+    dsb = target.dsb;
+    TEST_ASSERT(dsb != NULL, "cancel-pending: captured reserved DSB");
+    TEST_ASSERT(dsb && atomic_load(&dsb->pending_writes) == 1,
+                "cancel-pending: reserve increments pending");
+    TEST_ASSERT(dsb_cancel_write(&mgr, &open, &target) == HFSSS_OK,
+                "cancel-pending: unprogrammed cancel succeeds");
+    TEST_ASSERT(open == NULL, "cancel-pending: cancel clears open pointer");
+    TEST_ASSERT(dsb && atomic_load(&dsb->pending_writes) == 0,
+                "cancel-pending: cancel clears pending");
+    TEST_ASSERT(dsb && dsb->state == FTL_DSB_FREE,
+                "cancel-pending: empty canceled DSB returns to free list");
+
+    memset(&target, 0, sizeof(target));
+    TEST_ASSERT(dsb_reserve_write(&mgr, &open, &target) == HFSSS_OK,
+                "cancel-pending: programmed reserve succeeds");
+    dsb = target.dsb;
+    TEST_ASSERT(dsb_account_write(&mgr, &target) == HFSSS_OK,
+                "cancel-pending: account succeeds");
+    TEST_ASSERT(dsb_cancel_write(&mgr, &open, &target) == HFSSS_OK,
+                "cancel-pending: programmed cancel succeeds");
+    TEST_ASSERT(dsb && atomic_load(&dsb->pending_writes) == 0,
+                "cancel-pending: programmed cancel clears pending");
+    TEST_ASSERT(dsb && atomic_load(&dsb->valid_pages) == 0,
+                "cancel-pending: programmed cancel removes valid page");
+    TEST_ASSERT(dsb && atomic_load(&dsb->invalid_pages) == 1,
+                "cancel-pending: programmed cancel records invalid page");
+    TEST_ASSERT(dsb && dsb->state == FTL_DSB_OPEN,
+                "cancel-pending: programmed cancel keeps reusable DSB open");
+    TEST_ASSERT(open == dsb,
+                "cancel-pending: programmed cancel preserves open pointer");
+    TEST_ASSERT(dsb_find_victim(&mgr, GC_POLICY_GREEDY) != dsb,
+                "cancel-pending: reusable DSB is not a victim yet");
+    TEST_ASSERT(dsb && dsb_free(&mgr, dsb) == HFSSS_OK,
+                "cancel-pending: free programmed canceled DSB succeeds");
+
+    TEST_ASSERT(dsb_cancel_write(NULL, &open, &target) == HFSSS_ERR_INVAL,
+                "cancel-pending: cancel rejects NULL manager");
+    TEST_ASSERT(dsb_cancel_write(&mgr, NULL, &target) == HFSSS_ERR_INVAL,
+                "cancel-pending: cancel rejects NULL open slot");
+    TEST_ASSERT(dsb_cancel_write(&mgr, &open, NULL) == HFSSS_ERR_INVAL,
+                "cancel-pending: cancel rejects NULL target");
+
+    dsb_mgr_cleanup(&mgr);
+    block_mgr_cleanup(&blocks);
+}
+
 static void test_dsb_state_machine_edges(void)
 {
     struct ftl_config cfg = make_cfg();
@@ -470,6 +618,8 @@ int main(void)
     test_dsb_manager_multiple_groups_and_victims();
     test_dsb_mark_ppn_invalid_paths();
     test_dsb_write_cursor_stripes_across_members();
+    test_dsb_pending_write_hides_full_group_from_gc();
+    test_dsb_cancel_write_drains_pending_without_leaks();
     test_dsb_state_machine_edges();
 
     printf("\n========================================\n");
