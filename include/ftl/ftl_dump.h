@@ -48,5 +48,13 @@ int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
                          u64 total_lbas, u64 page_size,
                          u64 snapshot_sequence);
 int ftl_dump_section_crc(const void *data, u64 len, u32 *crc_out);
+int ftl_dump_write_section_to_mem(u8 *dst, u64 dst_len,
+                                  enum ftl_dump_section_type type,
+                                  const void *payload, u64 payload_len,
+                                  u64 base_sequence, u64 end_sequence,
+                                  struct ftl_dump_section_header *out_hdr,
+                                  u64 *written_out);
+int ftl_dump_validate_section(const u8 *src, u64 src_len,
+                              struct ftl_dump_section_header *hdr_out);
 
 #endif /* __HFSSS_FTL_DUMP_H */

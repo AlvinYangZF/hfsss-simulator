@@ -17,8 +17,30 @@ static void test_header_init_sets_magic_and_version(void)
     assert(hdr.snapshot_sequence == 123);
 }
 
+static void test_section_round_trip_validates_crc(void)
+{
+    struct ftl_dump_section_header sh;
+    const char payload[] = "mapping-section";
+    u8 out[256];
+    u64 written = 0;
+
+    assert(ftl_dump_write_section_to_mem(out, sizeof(out),
+           FTL_DUMP_SECTION_SUMMARY, payload, sizeof(payload),
+           10, 20, &sh, &written) == HFSSS_OK);
+    assert(sh.type == FTL_DUMP_SECTION_SUMMARY);
+    assert(sh.record_count == 1);
+    assert(sh.base_sequence == 10);
+    assert(sh.end_sequence == 20);
+    assert(written == sizeof(sh) + sizeof(payload));
+    assert(ftl_dump_validate_section(out, written, &sh) == HFSSS_OK);
+
+    out[sizeof(sh)] ^= 0x1;
+    assert(ftl_dump_validate_section(out, written, &sh) != HFSSS_OK);
+}
+
 int main(void)
 {
     test_header_init_sets_magic_and_version();
+    test_section_round_trip_validates_crc();
     return 0;
 }
