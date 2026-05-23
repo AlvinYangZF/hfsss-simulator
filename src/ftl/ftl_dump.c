@@ -850,10 +850,98 @@ int ftl_dump_live_to_buffer(struct ftl_ctx *ctx, u32 flags,
     return HFSSS_OK;
 }
 
+static int ftl_dump_rebuild_apply_section_payload(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_section_header *sh,
+    const u8 *payload,
+    struct ftl_dump_map_dir_record **map_dirs,
+    u64 *map_dir_count)
+{
+    switch ((enum ftl_dump_section_type)sh->type) {
+    case FTL_DUMP_SECTION_L2P_FLAT:
+        if (sh->length % sizeof(struct ftl_dump_l2p_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+        return ftl_dump_rebuild_apply_l2p_records(
+            ctx, (const struct ftl_dump_l2p_record *)payload,
+            sh->length / sizeof(struct ftl_dump_l2p_record));
+    case FTL_DUMP_SECTION_MAP_DIRECTORY:
+        if (sh->length % sizeof(struct ftl_dump_map_dir_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+
+        free(*map_dirs);
+        *map_dirs = NULL;
+        *map_dir_count = sh->length / sizeof(struct ftl_dump_map_dir_record);
+        if (*map_dir_count == 0) {
+            return HFSSS_OK;
+        }
+
+        *map_dirs = malloc((size_t)sh->length);
+        if (!*map_dirs) {
+            *map_dir_count = 0;
+            return HFSSS_ERR_NOMEM;
+        }
+        memcpy(*map_dirs, payload, (size_t)sh->length);
+        return HFSSS_OK;
+    case FTL_DUMP_SECTION_MAP_PAGE:
+        if (sh->length % sizeof(struct ftl_dump_map_page_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+        return ftl_dump_rebuild_apply_map_pages(
+            ctx, *map_dirs, *map_dir_count,
+            (const struct ftl_dump_map_page_record *)payload,
+            sh->length / sizeof(struct ftl_dump_map_page_record));
+    case FTL_DUMP_SECTION_MAP_LOG:
+        if (sh->length % sizeof(struct ftl_dump_map_log_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+        return ftl_dump_rebuild_apply_map_log(
+            ctx, (const struct ftl_dump_map_log_record *)payload,
+            sh->length / sizeof(struct ftl_dump_map_log_record));
+    case FTL_DUMP_SECTION_SB_JOURNAL:
+        if (sh->length % sizeof(struct ftl_dump_sb_journal_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+        return ftl_dump_rebuild_apply_sb_journal(
+            ctx, (const struct ftl_dump_sb_journal_record *)payload,
+            sh->length / sizeof(struct ftl_dump_sb_journal_record));
+    case FTL_DUMP_SECTION_TRIM_BITMAP: {
+        const struct ftl_dump_trim_bitmap_header *trim_hdr;
+        const u64 *words;
+        u64 words_len;
+
+        if (sh->length < sizeof(*trim_hdr)) {
+            return HFSSS_ERR_INVAL;
+        }
+        words_len = sh->length - sizeof(*trim_hdr);
+        if (words_len % sizeof(*words) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+
+        trim_hdr = (const struct ftl_dump_trim_bitmap_header *)payload;
+        words = (const u64 *)(payload + sizeof(*trim_hdr));
+        return ftl_dump_rebuild_apply_trim_bitmap(
+            ctx, trim_hdr, words, words_len / sizeof(*words));
+    }
+    case FTL_DUMP_SECTION_TRIM_RANGE_LOG:
+        if (sh->length % sizeof(struct ftl_dump_trim_range_record) != 0) {
+            return HFSSS_ERR_INVAL;
+        }
+        return ftl_dump_rebuild_apply_trim_ranges(
+            ctx, (const struct ftl_dump_trim_range_record *)payload,
+            sh->length / sizeof(struct ftl_dump_trim_range_record));
+    default:
+        return HFSSS_OK;
+    }
+}
+
 int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
                                  const u8 *data, u64 len)
 {
     struct ftl_dump_file_header hdr;
+    struct ftl_dump_map_dir_record *map_dirs = NULL;
+    u64 map_dir_count = 0;
     u64 pos;
     int ret;
 
@@ -882,6 +970,7 @@ int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
         u64 section_total;
 
         if (pos >= len) {
+            free(map_dirs);
             ftl_dump_rebuild_cleanup(ctx);
             return HFSSS_ERR_INVAL;
         }
@@ -889,76 +978,30 @@ int ftl_dump_rebuild_from_buffer(struct ftl_dump_rebuild_ctx *ctx,
         section = data + pos;
         ret = ftl_dump_validate_section(section, len - pos, &sh);
         if (ret != HFSSS_OK) {
+            free(map_dirs);
             ftl_dump_rebuild_cleanup(ctx);
             return ret;
         }
         payload = section + sh.offset;
 
-        switch ((enum ftl_dump_section_type)sh.type) {
-        case FTL_DUMP_SECTION_L2P_FLAT:
-            if (sh.length % sizeof(struct ftl_dump_l2p_record) != 0) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return HFSSS_ERR_INVAL;
-            }
-            ret = ftl_dump_rebuild_apply_l2p_records(
-                ctx, (const struct ftl_dump_l2p_record *)payload,
-                sh.length / sizeof(struct ftl_dump_l2p_record));
-            if (ret != HFSSS_OK) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return ret;
-            }
-            break;
-        case FTL_DUMP_SECTION_MAP_LOG:
-            if (sh.length % sizeof(struct ftl_dump_map_log_record) != 0) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return HFSSS_ERR_INVAL;
-            }
-            ret = ftl_dump_rebuild_apply_map_log(
-                ctx, (const struct ftl_dump_map_log_record *)payload,
-                sh.length / sizeof(struct ftl_dump_map_log_record));
-            if (ret != HFSSS_OK) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return ret;
-            }
-            break;
-        case FTL_DUMP_SECTION_SB_JOURNAL:
-            if (sh.length % sizeof(struct ftl_dump_sb_journal_record) != 0) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return HFSSS_ERR_INVAL;
-            }
-            ret = ftl_dump_rebuild_apply_sb_journal(
-                ctx, (const struct ftl_dump_sb_journal_record *)payload,
-                sh.length / sizeof(struct ftl_dump_sb_journal_record));
-            if (ret != HFSSS_OK) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return ret;
-            }
-            break;
-        case FTL_DUMP_SECTION_TRIM_RANGE_LOG:
-            if (sh.length % sizeof(struct ftl_dump_trim_range_record) != 0) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return HFSSS_ERR_INVAL;
-            }
-            ret = ftl_dump_rebuild_apply_trim_ranges(
-                ctx, (const struct ftl_dump_trim_range_record *)payload,
-                sh.length / sizeof(struct ftl_dump_trim_range_record));
-            if (ret != HFSSS_OK) {
-                ftl_dump_rebuild_cleanup(ctx);
-                return ret;
-            }
-            break;
-        default:
-            break;
+        ret = ftl_dump_rebuild_apply_section_payload(
+            ctx, &sh, payload, &map_dirs, &map_dir_count);
+        if (ret != HFSSS_OK) {
+            free(map_dirs);
+            ftl_dump_rebuild_cleanup(ctx);
+            return ret;
         }
 
         section_total = sh.offset + sh.length;
         if (section_total > len - pos) {
+            free(map_dirs);
             ftl_dump_rebuild_cleanup(ctx);
             return HFSSS_ERR_INVAL;
         }
         pos += section_total;
     }
 
+    free(map_dirs);
     return HFSSS_OK;
 }
 
