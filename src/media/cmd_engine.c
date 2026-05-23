@@ -148,11 +148,41 @@ static void engine_wait_until_available_mask(struct eat_ctx *eat, enum op_type o
 static void eat_update_stage_mask(struct eat_ctx *eat, enum op_type op, u32 ch, u32 chip, u32 die, u32 plane_mask,
                                   u64 stage_ns)
 {
+    if (!eat || ch >= MAX_CHANNELS || chip >= MAX_CHIPS_PER_CHANNEL || die >= MAX_DIES_PER_CHIP) {
+        return;
+    }
+
+    u64 new_eat = get_time_ns() + stage_ns;
+
+    mutex_lock(&eat->lock, 0);
+    switch (op) {
+    case OP_READ:
+    case OP_PROGRAM:
+    case OP_ERASE:
+        break;
+    default:
+        if (new_eat > eat->channel_eat[ch]) {
+            eat->channel_eat[ch] = new_eat;
+        }
+        break;
+    }
+
+    if (new_eat > eat->chip_eat[ch][chip]) {
+        eat->chip_eat[ch][chip] = new_eat;
+    }
+
+    if (new_eat > eat->die_eat[ch][chip][die]) {
+        eat->die_eat[ch][chip][die] = new_eat;
+    }
+
     u32 p;
     FOR_EACH_PLANE(p, plane_mask)
     {
-        eat_update_stage(eat, op, ch, chip, die, p, stage_ns);
+        if (p < MAX_PLANES_PER_DIE && new_eat > eat->plane_eat[ch][chip][die][p]) {
+            eat->plane_eat[ch][chip][die][p] = new_eat;
+        }
     }
+    mutex_unlock(&eat->lock);
 }
 
 /*

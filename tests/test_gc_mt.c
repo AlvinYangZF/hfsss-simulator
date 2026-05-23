@@ -379,6 +379,77 @@ static void test_gc_mt_transient_busy_preserves_mapping(void)
     teardown(&env);
 }
 
+static void test_gc_mt_legacy_block_path_after_dsb_detach(void)
+{
+    printf("\n=== GC MT: legacy block path after DSB detach ===\n");
+
+    struct test_env env;
+    memset(&env, 0, sizeof(env));
+    int ret = setup(&env);
+    TEST_ASSERT(ret == HFSSS_OK, "setup succeeds");
+    if (ret != HFSSS_OK) return;
+
+    struct ftl_ctx *ftl = &env.mt.ftl;
+    struct taa_ctx *taa = &env.mt.taa;
+    uint8_t wbuf[PGSZ];
+    int errors = 0;
+
+    for (u32 i = 0; i < 64; i++) {
+        memset(wbuf, (uint8_t)(i & 0xFF), PGSZ);
+        ret = ftl_write_page_mt(ftl, taa, i, wbuf);
+        if (ret != HFSSS_OK) errors++;
+    }
+    TEST_ASSERT(errors == 0, "initial DSB-backed writes succeed");
+    if (errors != 0) {
+        teardown(&env);
+        return;
+    }
+
+    errors = 0;
+    for (u32 i = 0; i < 32; i++) {
+        memset(wbuf, (uint8_t)((i + 0x80) & 0xFF), PGSZ);
+        ret = ftl_write_page_mt(ftl, taa, i, wbuf);
+        if (ret != HFSSS_OK) errors++;
+    }
+    TEST_ASSERT(errors == 0, "overwrite dirties the first DSB stripe");
+    if (errors != 0) {
+        teardown(&env);
+        return;
+    }
+
+    gc_attach_dsb(&ftl->gc, NULL, NULL);
+
+    u64 moved_before = ftl->gc.moved_pages;
+    u64 reclaimed_before = ftl->gc.reclaimed_blocks;
+    int gc_ret = gc_run_mt(&ftl->gc, &ftl->block_mgr, taa, ftl->hal);
+    printf("  legacy gc_run_mt returned: %d\n", gc_ret);
+
+    TEST_ASSERT(gc_ret == HFSSS_OK, "legacy block-level GC succeeds");
+    TEST_ASSERT(ftl->gc.moved_pages > moved_before,
+                "legacy GC relocated live pages from a partially invalid block");
+    TEST_ASSERT(ftl->gc.reclaimed_blocks > reclaimed_before,
+                "legacy GC reclaimed the victim block");
+
+    uint8_t rbuf[PGSZ];
+    int verify_errors = 0;
+    for (u32 i = 0; i < 64; i++) {
+        uint8_t expected[PGSZ];
+        uint8_t fill = (i < 32) ? (uint8_t)((i + 0x80) & 0xFF)
+                                : (uint8_t)(i & 0xFF);
+
+        memset(expected, fill, PGSZ);
+        memset(rbuf, 0, sizeof(rbuf));
+        ret = ftl_read_page_mt(ftl, taa, i, rbuf);
+        if (ret != HFSSS_OK || memcmp(expected, rbuf, PGSZ) != 0) {
+            verify_errors++;
+        }
+    }
+    TEST_ASSERT(verify_errors == 0,
+                "legacy GC preserves mixed original and overwritten data");
+
+    teardown(&env);
+}
+
 /* =====================================================================
  * L4 priority + WFQ integration tests.
  *
@@ -675,6 +746,7 @@ static void test_host_write_vs_normal_gc_wfq(void)
     };
 
     u64 moved_start = ftl->gc.moved_pages;
+    u64 reclaimed_start = ftl->gc.reclaimed_blocks;
     pthread_t h1, h2, g1, g2;
     pthread_create(&h1, NULL, l4_host_write_worker, &host_ctx);
     pthread_create(&h2, NULL, l4_host_write_worker, &host_ctx);
@@ -688,11 +760,14 @@ static void test_host_write_vs_normal_gc_wfq(void)
     pthread_join(g2, NULL);
 
     u64 hc = atomic_load(&host_count);
-    u64 gp = ftl->gc.moved_pages - moved_start;
-    u64 total = hc + gp;
-    double gc_share = (total > 0) ? (double)gp / (double)total : 0.0;
+    u64 moved = ftl->gc.moved_pages - moved_start;
+    u64 reclaimed = ftl->gc.reclaimed_blocks - reclaimed_start;
+    u64 gc_work = moved + reclaimed;
+    u64 total = hc + gc_work;
+    double gc_share = (total > 0) ? (double)gc_work / (double)total : 0.0;
     printf("  host writes=%" PRIu64 " gc moved_pages=%" PRIu64
-           " gc_share=%.3f\n", hc, gp, gc_share);
+           " gc reclaimed=%" PRIu64 " gc_share=%.3f\n",
+           hc, moved, reclaimed, gc_share);
 
     /*
      * Both classes share T3 weight 1:1 in dispatcher policy. Completion
@@ -702,7 +777,7 @@ static void test_host_write_vs_normal_gc_wfq(void)
      * progress.
      */
     TEST_ASSERT(total > 50, "produced enough samples for ratio check");
-    TEST_ASSERT(hc > 0 && gp > 0,
+    TEST_ASSERT(hc > 0 && gc_work > 0,
                 "neither class is starved at T3 share");
     TEST_ASSERT(gc_share >= 0.01,
                 "gc gets at least 1% share at T3 (not starved)");
@@ -764,6 +839,7 @@ int main(void)
     test_gc_mt_reclaims_blocks();
     test_gc_mt_respects_admit_callback_reject();
     test_gc_mt_transient_busy_preserves_mapping();
+    test_gc_mt_legacy_block_path_after_dsb_detach();
     test_critical_gc_preempts_host();
     test_host_write_vs_normal_gc_wfq();
     test_idle_gc_drains_when_host_quiet();

@@ -134,6 +134,7 @@ STRESS_MIXED_TRIM = $(BIN_DIR)/stress_mixed_trim
 TEST_FTL_INT = $(BIN_DIR)/test_ftl_integrity
 STRESS_ADMIN_MIX = $(BIN_DIR)/stress_admin_mix
 TEST_SB = $(BIN_DIR)/test_superblock
+TEST_DATA_SB = $(BIN_DIR)/test_data_superblock
 TEST_POWER_CYCLE = $(BIN_DIR)/test_power_cycle
 TEST_FOUNDATION = $(BIN_DIR)/test_foundation
 TEST_T10PI = $(BIN_DIR)/test_t10_pi
@@ -173,6 +174,7 @@ TEST_TICKET_LOCK = $(BIN_DIR)/test_ticket_lock
 TEST_PROFILE_MATRIX = $(BIN_DIR)/test_profile_matrix
 TEST_MP_CONCURRENCY = $(BIN_DIR)/test_media_multi_plane_concurrency
 TEST_CHANNEL_WORKER = $(BIN_DIR)/test_channel_worker
+TEST_BACKEND_SCHED = $(BIN_DIR)/test_backend_sched
 BENCH_CQ = $(BIN_DIR)/bench_channel_worker_cq
 SYSTEST_NVME_CLI = $(BIN_DIR)/systest_nvme_cli_compat
 SYSTEST_FIO_COMPAT = $(BIN_DIR)/systest_fio_compat
@@ -217,7 +219,8 @@ COVERAGE_UT_BINS = $(COVERAGE_BIN_DIR)/test_common $(COVERAGE_BIN_DIR)/test_medi
 	$(COVERAGE_BIN_DIR)/test_prp $(COVERAGE_BIN_DIR)/stress_rw \
 	$(COVERAGE_BIN_DIR)/stress_mixed $(COVERAGE_BIN_DIR)/stress_mixed_trim \
 	$(COVERAGE_BIN_DIR)/test_ftl_integrity $(COVERAGE_BIN_DIR)/stress_admin_mix \
-	$(COVERAGE_BIN_DIR)/test_superblock $(COVERAGE_BIN_DIR)/test_power_cycle \
+	$(COVERAGE_BIN_DIR)/test_superblock $(COVERAGE_BIN_DIR)/test_data_superblock \
+	$(COVERAGE_BIN_DIR)/test_power_cycle \
 	$(COVERAGE_BIN_DIR)/test_foundation $(COVERAGE_BIN_DIR)/test_t10_pi \
 	$(COVERAGE_BIN_DIR)/systest_data_integrity $(COVERAGE_BIN_DIR)/systest_nvme_compliance \
 	$(COVERAGE_BIN_DIR)/systest_error_boundary $(COVERAGE_BIN_DIR)/systest_wear_gc \
@@ -246,6 +249,7 @@ COVERAGE_UT_BINS = $(COVERAGE_BIN_DIR)/test_common $(COVERAGE_BIN_DIR)/test_medi
 	$(COVERAGE_BIN_DIR)/test_profile_matrix \
 	$(COVERAGE_BIN_DIR)/test_media_multi_plane_concurrency \
 	$(COVERAGE_BIN_DIR)/test_channel_worker \
+	$(COVERAGE_BIN_DIR)/test_backend_sched \
 	$(COVERAGE_BIN_DIR)/systest_nvme_cli_compat \
 	$(COVERAGE_BIN_DIR)/systest_fio_compat \
 	$(COVERAGE_BIN_DIR)/systest_phase7_integration \
@@ -265,7 +269,7 @@ COVERAGE_BINS = $(COVERAGE_UT_BINS) $(COVERAGE_E2E_BINS)
 	qemu-blackbox qemu-blackbox-list qemu-blackbox-ci qemu-blackbox-soak pre-checkin \
 	setup-guest
 
-all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
+all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_DATA_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(TEST_BACKEND_SCHED) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
 	@echo "========================================"
 	@echo "HFSSS build complete!"
 	@echo "========================================"
@@ -432,6 +436,10 @@ $(TEST_CHANNEL_WORKER): $(TEST_DIR)/test_channel_worker.c $(LIBHFSSS_CTRL) $(LIB
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-controller -lhfsss-media -lhfsss-common $(LDFLAGS)
 
+$(TEST_BACKEND_SCHED): $(TEST_DIR)/test_backend_sched.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common $(LDFLAGS)
+
 $(BENCH_CQ): $(TEST_DIR)/bench_channel_worker_cq.c $(LIBHFSSS_CTRL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-controller -lhfsss-media -lhfsss-common $(LDFLAGS)
@@ -561,6 +569,10 @@ $(STRESS_ADMIN_MIX): $(TEST_DIR)/stress_admin_mix.c $(LIBHFSSS_PCIE) $(LIBHFSSS_
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
 
 $(TEST_SB): $(TEST_DIR)/test_superblock.c $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common $(LDFLAGS)
+
+$(TEST_DATA_SB): $(TEST_DIR)/test_data_superblock.c $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common $(LDFLAGS)
 
@@ -786,6 +798,8 @@ test: all
 	@echo ""
 	@$(TEST_CHANNEL_WORKER)
 	@echo ""
+	@$(TEST_BACKEND_SCHED)
+	@echo ""
 	@$(SYSTEST_NVME_CLI)
 	@echo ""
 	@$(SYSTEST_FIO_COMPAT)
@@ -839,6 +853,8 @@ test: all
 	@$(TEST_PRP)
 	@echo ""
 	@$(TEST_FTL_INT)
+	@echo ""
+	@$(TEST_DATA_SB)
 	@echo ""
 	@$(TEST_POWER_CYCLE)
 	@echo ""

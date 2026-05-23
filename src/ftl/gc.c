@@ -1,4 +1,5 @@
 #include "ftl/gc.h"
+#include "ftl/data_superblock.h"
 #include "ftl/die_dispatcher.h"
 #include "ftl/taa.h"
 #include "hal/hal.h"
@@ -230,9 +231,48 @@ void gc_attach_admit_cb(struct gc_ctx *ctx,
     mutex_unlock(&ctx->lock);
 }
 
+void gc_attach_dsb(struct gc_ctx *ctx, struct ftl_dsb_mgr *dsb_mgr,
+                   struct ftl_data_superblock **gc_open_dsb)
+{
+    if (!ctx) {
+        return;
+    }
+
+    mutex_lock(&ctx->lock, 0);
+    ctx->dsb_mgr = dsb_mgr;
+    ctx->gc_open_dsb = gc_open_dsb;
+    mutex_unlock(&ctx->lock);
+}
+
 bool gc_should_trigger(struct gc_ctx *ctx, u64 free_blocks)
 {
     return ctx && free_blocks <= ctx->threshold;
+}
+
+static bool gc_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
+                                union ppn ppn)
+{
+    u32 i;
+
+    if (!dsb) {
+        return false;
+    }
+
+    for (i = 0; i < dsb->member_count; i++) {
+        const struct ftl_dsb_member *member = &dsb->members[i];
+        if (!member->active || !member->block) {
+            continue;
+        }
+        if (member->channel == ppn.bits.channel &&
+            member->chip == ppn.bits.chip &&
+            member->die == ppn.bits.die &&
+            member->plane == ppn.bits.plane &&
+            member->block->block_id == ppn.bits.block) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 /*
@@ -536,6 +576,210 @@ erase_and_free:
     return HFSSS_OK;
 }
 
+static int gc_run_mt_dsb(struct gc_ctx *ctx, struct block_mgr *block_mgr,
+                         struct taa_ctx *taa, struct hal_ctx *hal)
+{
+    struct ftl_data_superblock *victim;
+    struct die_dispatcher *disp;
+    gc_admit_gc_fn admit_fn;
+    void *admit_ctx;
+    gc_trigger_t trigger;
+    die_priority_t prio;
+    u8 *page_buf = NULL;
+    u64 moved = 0;
+    u64 reclaimed = 0;
+    int ret = HFSSS_OK;
+    int abort_rc = HFSSS_ERR_NOSPC;
+
+    mutex_lock(&ctx->lock, 0);
+    if (ctx->running) {
+        mutex_unlock(&ctx->lock);
+        return HFSSS_ERR_BUSY;
+    }
+    ctx->running = true;
+    admit_fn = ctx->admit_gc_fn;
+    admit_ctx = ctx->admit_gc_ctx;
+    trigger = ctx->current_trigger;
+    mutex_unlock(&ctx->lock);
+
+    prio = die_dispatcher_prio_for_gc(trigger);
+    disp = gc_get_die_dispatcher(hal);
+
+    victim = dsb_find_victim(ctx->dsb_mgr, ctx->policy);
+    if (!victim) {
+        ret = HFSSS_ERR_NOENT;
+        goto out_stats;
+    }
+
+    ret = dsb_mark_gc(ctx->dsb_mgr, victim);
+    if (ret != HFSSS_OK) {
+        goto out_stats;
+    }
+
+    if (hal && hal->nand) {
+        u32 page_size = hal->nand->page_size;
+
+        page_buf = (u8 *)malloc(page_size);
+        if (!page_buf) {
+            dsb_unmark_gc(ctx->dsb_mgr, victim);
+            ret = HFSSS_ERR_NOMEM;
+            goto out_stats;
+        }
+
+        for (u64 lba = 0; lba < taa->total_lbas; lba++) {
+            struct ftl_dsb_write_target target;
+            union ppn src_ppn;
+            u8 spare_buf[64];
+            bool reloc_installed = false;
+
+            if (admit_fn) {
+                struct timespec ts;
+                u64 now_ns;
+
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                now_ns = (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
+                if (!admit_fn(admit_ctx, now_ns)) {
+                    mutex_lock(&ctx->lock, 0);
+                    ctx->det_window_rejects++;
+                    mutex_unlock(&ctx->lock);
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    ret = abort_rc;
+                    goto out_free;
+                }
+            }
+
+            if (taa_lookup(taa, lba, &src_ppn) != HFSSS_OK) {
+                continue;
+            }
+            if (!gc_dsb_contains_ppn(victim, src_ppn)) {
+                continue;
+            }
+
+            memset(spare_buf, 0xFF, sizeof(spare_buf));
+            ret = gc_hal_read_with_wait(hal, disp, prio,
+                                        src_ppn.bits.channel,
+                                        src_ppn.bits.chip,
+                                        src_ppn.bits.die,
+                                        src_ppn.bits.plane,
+                                        src_ppn.bits.block,
+                                        src_ppn.bits.page,
+                                        page_buf, spare_buf);
+            if (ret != HFSSS_OK) {
+                if (gc_transient_submit_error(ret)) {
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
+                taa_remove(taa, lba);
+                dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
+                continue;
+            }
+
+            ret = dsb_reserve_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+            if (ret != HFSSS_OK) {
+                dsb_unmark_gc(ctx->dsb_mgr, victim);
+                goto out_free;
+            }
+
+            ret = gc_hal_program_with_wait(hal, disp, prio,
+                                           target.ppn.bits.channel,
+                                           target.ppn.bits.chip,
+                                           target.ppn.bits.die,
+                                           target.ppn.bits.plane,
+                                           target.ppn.bits.block,
+                                           target.ppn.bits.page,
+                                           page_buf, spare_buf);
+            if (ret != HFSSS_OK) {
+                if (gc_transient_submit_error(ret)) {
+                    dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
+                if (ret == HFSSS_ERR_IO) {
+                    block_mark_bad(block_mgr, target.block);
+                } else {
+                    block_mark_closed(block_mgr, target.block);
+                }
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                taa_remove(taa, lba);
+                dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
+                continue;
+            }
+
+            ret = dsb_account_write(ctx->dsb_mgr, &target);
+            if (ret != HFSSS_OK) {
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                dsb_unmark_gc(ctx->dsb_mgr, victim);
+                goto out_free;
+            }
+
+            ret = taa_update_if_equal(taa, lba, src_ppn, target.ppn,
+                                      &reloc_installed);
+            if (ret != HFSSS_OK) {
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+                dsb_unmark_gc(ctx->dsb_mgr, victim);
+                goto out_free;
+            }
+
+            if (reloc_installed) {
+                ret = dsb_publish_write(ctx->dsb_mgr, ctx->gc_open_dsb,
+                                        &target);
+                if (ret != HFSSS_OK) {
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
+                dsb_mark_ppn_invalid(ctx->dsb_mgr, src_ppn);
+                moved++;
+            } else {
+                dsb_cancel_write(ctx->dsb_mgr, ctx->gc_open_dsb, &target);
+            }
+        }
+    }
+
+    if (hal) {
+        for (u32 i = 0; i < victim->member_count; i++) {
+            struct ftl_dsb_member *member = &victim->members[i];
+
+            if (!member->active || !member->block) {
+                continue;
+            }
+
+            ret = gc_hal_erase_with_wait(hal, disp, prio,
+                                         member->channel,
+                                         member->chip,
+                                         member->die,
+                                         member->plane,
+                                         member->block->block_id);
+            if (ret != HFSSS_OK) {
+                if (gc_transient_submit_error(ret)) {
+                    dsb_unmark_gc(ctx->dsb_mgr, victim);
+                    goto out_free;
+                }
+                block_mark_bad(block_mgr, member->block);
+                continue;
+            }
+            reclaimed++;
+        }
+    }
+
+    ret = dsb_free(ctx->dsb_mgr, victim);
+
+out_free:
+    free(page_buf);
+
+out_stats:
+    mutex_lock(&ctx->lock, 0);
+    if (ret == HFSSS_OK || moved > 0 || reclaimed > 0) {
+        ctx->gc_write_pages += moved;
+        ctx->gc_count++;
+        ctx->moved_pages += moved;
+        ctx->reclaimed_blocks += reclaimed;
+    }
+    ctx->running = false;
+    mutex_unlock(&ctx->lock);
+
+    return ret;
+}
+
 int gc_run_mt(struct gc_ctx *ctx, struct block_mgr *block_mgr,
               struct taa_ctx *taa, void *hal_ctx)
 {
@@ -549,6 +793,10 @@ int gc_run_mt(struct gc_ctx *ctx, struct block_mgr *block_mgr,
 
     if (!ctx || !block_mgr || !taa) {
         return HFSSS_ERR_INVAL;
+    }
+
+    if (ctx->dsb_mgr && ctx->dsb_mgr->enabled && ctx->gc_open_dsb) {
+        return gc_run_mt_dsb(ctx, block_mgr, taa, hal);
     }
 
     /*

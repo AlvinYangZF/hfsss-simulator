@@ -49,6 +49,16 @@ static inline void block_page_count_inc(_Atomic u32 *counter)
     atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
 }
 
+static inline void block_clear_dsb_owner(struct block_desc *block)
+{
+    if (!block) {
+        return;
+    }
+
+    block->dsb_id = 0;
+    block->dsb_member = 0;
+}
+
 static u32 block_free_shard_index(struct block_mgr *mgr, u32 channel, u32 plane)
 {
     return channel * mgr->planes_per_die + plane;
@@ -143,6 +153,7 @@ static struct block_desc *block_alloc_from_shard(struct block_mgr *mgr,
     block->state = FTL_BLOCK_OPEN;
     block_page_count_store(&block->valid_page_count, 0);
     block_page_count_store(&block->invalid_page_count, 0);
+    block_clear_dsb_owner(block);
     mutex_unlock(&shard->lock);
 
     mutex_lock(&mgr->lock, 0);
@@ -279,6 +290,7 @@ int block_mgr_init(struct block_mgr *mgr, u32 channel_count, u32 chips_per_chann
                         block->erase_count = 0;
                         block->last_write_ts = 0;
                         block->cost = 0;
+                        block_clear_dsb_owner(block);
 
                         /* O(1) tail-append — avoids the O(n) walk in
                          * block_list_add_tail on every insertion. */
@@ -362,6 +374,60 @@ struct block_desc *block_alloc_for_channel_plane(struct block_mgr *mgr,
     return block_alloc(mgr);
 }
 
+struct block_desc *block_alloc_for_lane(struct block_mgr *mgr,
+                                        u32 channel,
+                                        u32 chip,
+                                        u32 die,
+                                        u32 plane)
+{
+    struct block_free_shard *shard;
+    struct block_desc *block;
+
+    if (!mgr) {
+        return NULL;
+    }
+
+    if (channel >= mgr->channel_count ||
+        chip >= mgr->chips_per_channel ||
+        die >= mgr->dies_per_chip ||
+        plane >= mgr->planes_per_die) {
+        return NULL;
+    }
+
+    shard = block_get_free_shard(mgr, channel, plane);
+    if (!shard) {
+        return NULL;
+    }
+
+    mutex_lock(&shard->lock, 0);
+    for (block = shard->free_list; block != NULL; block = block->next) {
+        if (block->state == FTL_BLOCK_FREE &&
+            block->channel == channel &&
+            block->chip == chip &&
+            block->die == die &&
+            block->plane == plane) {
+            block_list_remove(&shard->free_list, block);
+            block_mgr_count_dec(&shard->free_blocks);
+            block_mgr_count_dec(&mgr->free_blocks);
+            block->state = FTL_BLOCK_OPEN;
+            block_page_count_store(&block->valid_page_count, 0);
+            block_page_count_store(&block->invalid_page_count, 0);
+            block_clear_dsb_owner(block);
+            mutex_unlock(&shard->lock);
+
+            mutex_lock(&mgr->lock, 0);
+            block_list_add_head(&mgr->open_list, block);
+            block_mgr_count_inc(&mgr->open_blocks);
+            mutex_unlock(&mgr->lock);
+
+            return block;
+        }
+    }
+    mutex_unlock(&shard->lock);
+
+    return NULL;
+}
+
 int block_free(struct block_mgr *mgr, struct block_desc *block)
 {
     struct block_free_shard *shard;
@@ -398,6 +464,7 @@ int block_free(struct block_mgr *mgr, struct block_desc *block)
     block->state = FTL_BLOCK_FREE;
     block_page_count_store(&block->valid_page_count, 0);
     block_page_count_store(&block->invalid_page_count, 0);
+    block_clear_dsb_owner(block);
 
     mutex_unlock(&mgr->lock);
 
@@ -652,6 +719,7 @@ int block_mark_bad(struct block_mgr *mgr, struct block_desc *block)
             block_mgr_count_dec(&shard->free_blocks);
             block_mgr_count_dec(&mgr->free_blocks);
             block->state = FTL_BLOCK_BAD;
+            block_clear_dsb_owner(block);
         }
         mutex_unlock(&shard->lock);
 
@@ -681,6 +749,7 @@ int block_mark_bad(struct block_mgr *mgr, struct block_desc *block)
     }
 
     block->state = FTL_BLOCK_BAD;
+    block_clear_dsb_owner(block);
 
     mutex_unlock(&mgr->lock);
 
@@ -716,6 +785,7 @@ int block_mark_reserved(struct block_mgr *mgr, struct block_desc *block)
             block_mgr_count_dec(&shard->free_blocks);
             block_mgr_count_dec(&mgr->free_blocks);
             block->state = FTL_BLOCK_RESERVED;
+            block_clear_dsb_owner(block);
             mutex_unlock(&shard->lock);
             return HFSSS_OK;
         }
@@ -743,6 +813,7 @@ int block_mark_reserved(struct block_mgr *mgr, struct block_desc *block)
     }
 
     block->state = FTL_BLOCK_RESERVED;
+    block_clear_dsb_owner(block);
 
     mutex_unlock(&mgr->lock);
 

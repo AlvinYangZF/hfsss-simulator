@@ -5,6 +5,8 @@
 #include "common/mutex.h"
 #include "ftl/mapping.h"
 #include "ftl/block.h"
+#include "ftl/backend_sched.h"
+#include "ftl/data_superblock.h"
 #include "ftl/gc.h"
 #include "ftl/wear_level.h"
 #include "ftl/ecc.h"
@@ -60,6 +62,10 @@ struct ftl_ctx {
     struct ecc_ctx ecc;
     struct error_ctx error;
     struct superblock_ctx sb;
+    struct ftl_backend_sched backend_sched;
+    struct ftl_dsb_mgr dsb_mgr;
+    struct ftl_data_superblock *host_open_dsb;
+    struct ftl_data_superblock *gc_open_dsb;
     struct hal_ctx *hal;
     /*
      * NAND profile resolved at ftl_init via hal_get_profile(). Read-only
