@@ -1,0 +1,52 @@
+#ifndef __HFSSS_FTL_DUMP_H
+#define __HFSSS_FTL_DUMP_H
+
+#include "common/common.h"
+
+#define FTL_DUMP_MAGIC   0x44505446u
+#define FTL_DUMP_VERSION 1u
+
+enum ftl_dump_section_type {
+    FTL_DUMP_SECTION_MANIFEST = 1,
+    FTL_DUMP_SECTION_L2P_FLAT = 2,
+    FTL_DUMP_SECTION_MAP_DIRECTORY = 3,
+    FTL_DUMP_SECTION_MAP_PAGE = 4,
+    FTL_DUMP_SECTION_MAP_LOG = 5,
+    FTL_DUMP_SECTION_SB_JOURNAL = 6,
+    FTL_DUMP_SECTION_TRIM_BITMAP = 7,
+    FTL_DUMP_SECTION_TRIM_RANGE_LOG = 8,
+    FTL_DUMP_SECTION_P2L_DEBUG = 9,
+    FTL_DUMP_SECTION_SUMMARY = 10,
+};
+
+struct ftl_dump_section_header {
+    u32 type;
+    u32 version;
+    u64 offset;
+    u64 length;
+    u64 record_count;
+    u64 base_sequence;
+    u64 end_sequence;
+    u32 crc32;
+    u32 flags;
+};
+
+struct ftl_dump_file_header {
+    u32 magic;
+    u32 version;
+    u32 header_size;
+    u32 section_count;
+    u64 created_ns;
+    u64 total_lbas;
+    u64 page_size;
+    u64 snapshot_sequence;
+    u32 flags;
+    u32 header_crc32;
+};
+
+int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
+                         u64 total_lbas, u64 page_size,
+                         u64 snapshot_sequence);
+int ftl_dump_section_crc(const void *data, u64 len, u32 *crc_out);
+
+#endif /* __HFSSS_FTL_DUMP_H */

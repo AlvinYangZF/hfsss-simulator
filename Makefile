@@ -158,6 +158,7 @@ TEST_TAA = $(BIN_DIR)/test_taa
 TEST_FTL_MAP = $(BIN_DIR)/test_ftl_map
 TEST_FTL_MAP_LOG = $(BIN_DIR)/test_ftl_map_log
 TEST_FTL_TRIM_LOG = $(BIN_DIR)/test_ftl_trim_log
+TEST_FTL_DUMP_FORMAT = $(BIN_DIR)/test_ftl_dump_format
 TEST_FTL_STREAM = $(BIN_DIR)/test_ftl_stream
 TEST_FTL_BACKEND_EXEC = $(BIN_DIR)/test_ftl_backend_exec
 TEST_TRACE = $(BIN_DIR)/test_trace
@@ -615,6 +616,10 @@ $(TEST_FTL_MAP_LOG): $(TEST_DIR)/test_ftl_map_log.c $(LIBHFSSS_FTL) $(LIBHFSSS_C
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
 
 $(TEST_FTL_TRIM_LOG): $(TEST_DIR)/test_ftl_trim_log.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_DUMP_FORMAT): $(TEST_DIR)/test_ftl_dump_format.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
 
