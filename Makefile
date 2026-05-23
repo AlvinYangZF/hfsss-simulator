@@ -208,6 +208,7 @@ VHOST_SRC = $(SRC_DIR)/vhost
 HFSSS_IMG_EXPORT = $(BIN_DIR)/hfsss-img-export
 HFSSS_NBD = $(BIN_DIR)/hfsss-nbd-server
 TEST_VHOST = $(BIN_DIR)/test_vhost_proto
+FTL_DUMP_TOOL = $(BIN_DIR)/ftl-dump-tool
 
 # Coverage build set:
 # - UT coverage executes every built test_/systest_/stress_ binary
@@ -747,6 +748,11 @@ $(FTL_MFC_REPRO): tools/ftl_mfc_repro.c $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFS
 	@mkdir -p $(BIN_DIR)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) tools/ftl_mfc_repro.c -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common $(LDFLAGS)
+
+$(FTL_DUMP_TOOL): tools/ftl_dump_tool.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@mkdir -p $(BIN_DIR)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) tools/ftl_dump_tool.c -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
 
 # vhost protocol unit tests (WIP — depends on uncommitted vhost_user_blk source)
 # $(TEST_VHOST): $(TEST_DIR)/test_vhost_proto.c $(VHOST_OBJS) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_CTRL) $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
