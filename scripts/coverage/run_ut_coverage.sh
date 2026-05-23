@@ -70,7 +70,7 @@ echo "Capturing lcov data..."
 echo "========================================"
 lcov --capture --directory "$BUILD_DIR" --output-file "$INFO_RAW" \
      --rc branch_coverage=1 \
-     --ignore-errors deprecated,unsupported,inconsistent,inconsistent \
+     --ignore-errors deprecated,unsupported,inconsistent,inconsistent,path,path \
      --quiet
 
 # Remove non-firmware paths
