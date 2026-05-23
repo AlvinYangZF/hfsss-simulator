@@ -2,6 +2,7 @@
 #define __HFSSS_FTL_DUMP_H
 
 #include "common/common.h"
+#include "ftl/mapping.h"
 
 #define FTL_DUMP_MAGIC   0x44505446u
 #define FTL_DUMP_VERSION 1u
@@ -44,6 +45,28 @@ struct ftl_dump_file_header {
     u32 header_crc32;
 };
 
+struct ftl_dump_l2p_record {
+    u64 lba;
+    u64 ppn_raw;
+    u64 sequence;
+    u32 flags;
+    u32 reserved;
+};
+
+struct ftl_dump_rebuild_entry {
+    u64 ppn_raw;
+    u64 sequence;
+    bool valid;
+};
+
+struct ftl_dump_rebuild_ctx {
+    struct ftl_dump_rebuild_entry *l2p;
+    u64 total_lbas;
+    u64 applied_records;
+    u64 skipped_records;
+    bool initialized;
+};
+
 int ftl_dump_header_init(struct ftl_dump_file_header *hdr,
                          u64 total_lbas, u64 page_size,
                          u64 snapshot_sequence);
@@ -56,5 +79,13 @@ int ftl_dump_write_section_to_mem(u8 *dst, u64 dst_len,
                                   u64 *written_out);
 int ftl_dump_validate_section(const u8 *src, u64 src_len,
                               struct ftl_dump_section_header *hdr_out);
+int ftl_dump_rebuild_init(struct ftl_dump_rebuild_ctx *ctx, u64 total_lbas);
+void ftl_dump_rebuild_cleanup(struct ftl_dump_rebuild_ctx *ctx);
+int ftl_dump_rebuild_apply_l2p_records(
+    struct ftl_dump_rebuild_ctx *ctx,
+    const struct ftl_dump_l2p_record *records,
+    u64 count);
+int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
+                            u64 lba, union ppn *ppn_out);
 
 #endif /* __HFSSS_FTL_DUMP_H */
