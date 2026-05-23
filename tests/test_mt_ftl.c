@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "ftl/ftl_worker.h"
+#include "ftl/ftl_debug.h"
 #include "ftl/die_dispatcher.h"
 #include "media/media.h"
 #include "hal/hal.h"
@@ -39,16 +40,18 @@ struct test_env {
     struct ftl_mt_ctx    mt;
 };
 
-static int setup(struct test_env *env)
+static int setup_custom(struct test_env *env, u32 ch, u32 chip, u32 die,
+                        u32 plane, u32 blocks, u32 pages,
+                        u64 total_lbas, u32 read_worker_count)
 {
     struct media_config mcfg;
     memset(&mcfg, 0, sizeof(mcfg));
-    mcfg.channel_count     = CH;
-    mcfg.chips_per_channel = CHIP;
-    mcfg.dies_per_chip     = DIE;
-    mcfg.planes_per_die    = PLANE;
-    mcfg.blocks_per_plane  = BLKS;
-    mcfg.pages_per_block   = PGS;
+    mcfg.channel_count     = ch;
+    mcfg.chips_per_channel = chip;
+    mcfg.dies_per_chip     = die;
+    mcfg.planes_per_die    = plane;
+    mcfg.blocks_per_plane  = blocks;
+    mcfg.pages_per_block   = pages;
     mcfg.page_size         = PGSZ;
     mcfg.spare_size        = 64;
     mcfg.nand_type         = NAND_TYPE_TLC;
@@ -56,7 +59,7 @@ static int setup(struct test_env *env)
     int ret = media_init(&env->media, &mcfg);
     if (ret != HFSSS_OK) return ret;
 
-    ret = hal_nand_dev_init(&env->nand, CH, CHIP, DIE, PLANE, BLKS, PGS,
+    ret = hal_nand_dev_init(&env->nand, ch, chip, die, plane, blocks, pages,
                             PGSZ, 64, &env->media);
     if (ret != HFSSS_OK) { media_cleanup(&env->media); return ret; }
 
@@ -69,14 +72,15 @@ static int setup(struct test_env *env)
 
     struct ftl_config fcfg;
     memset(&fcfg, 0, sizeof(fcfg));
-    fcfg.channel_count     = CH;
-    fcfg.chips_per_channel = CHIP;
-    fcfg.dies_per_chip     = DIE;
-    fcfg.planes_per_die    = PLANE;
-    fcfg.blocks_per_plane  = BLKS;
-    fcfg.pages_per_block   = PGS;
+    fcfg.channel_count     = ch;
+    fcfg.chips_per_channel = chip;
+    fcfg.dies_per_chip     = die;
+    fcfg.planes_per_die    = plane;
+    fcfg.blocks_per_plane  = blocks;
+    fcfg.pages_per_block   = pages;
     fcfg.page_size         = PGSZ;
-    fcfg.total_lbas        = TOTAL_LBAS;
+    fcfg.total_lbas        = total_lbas;
+    fcfg.read_worker_count = read_worker_count;
     fcfg.op_ratio          = 20;
     fcfg.gc_policy         = GC_POLICY_GREEDY;
     fcfg.gc_threshold      = 5;
@@ -92,6 +96,11 @@ static int setup(struct test_env *env)
     }
 
     return HFSSS_OK;
+}
+
+static int setup(struct test_env *env)
+{
+    return setup_custom(env, CH, CHIP, DIE, PLANE, BLKS, PGS, TOTAL_LBAS, 0);
 }
 
 static void teardown(struct test_env *env)
@@ -120,6 +129,87 @@ static void test_mt_init_start_stop(void)
 
     ftl_mt_stop(&env.mt);
     TEST_ASSERT(1, "ftl_mt_stop completes without hang");
+
+    teardown(&env);
+}
+
+static void test_mt_role_based_routing(void)
+{
+    printf("\n=== MT FTL Role-Based Routing ===\n");
+
+    struct test_env env;
+    memset(&env, 0, sizeof(env));
+
+    int ret = setup(&env);
+    TEST_ASSERT(ret == HFSSS_OK, "setup succeeds");
+
+    struct io_request req;
+    u32 wid = FTL_NUM_WORKERS;
+    bool ok;
+
+    memset(&req, 0, sizeof(req));
+    req.opcode = IO_OP_WRITE;
+    for (u64 lba = 0; lba < FTL_NUM_WORKERS * 2; lba++) {
+        req.lba = lba;
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid == 0, "WRITE routes to mutation worker");
+    }
+
+    req.opcode = IO_OP_TRIM;
+    for (u64 lba = 0; lba < FTL_NUM_WORKERS * 2; lba++) {
+        req.lba = lba;
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid == 0, "TRIM routes to mutation worker");
+    }
+
+    req.opcode = IO_OP_FLUSH;
+    req.lba = 7;
+    wid = FTL_NUM_WORKERS;
+    ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+    TEST_ASSERT(ok && wid == 0, "FLUSH routes to mutation worker");
+
+    u32 seen[FTL_NUM_WORKERS];
+    memset(seen, 0, sizeof(seen));
+    req.opcode = IO_OP_READ;
+    req.lba = 0;
+    for (u32 i = 0; i < (FTL_NUM_WORKERS - 1) * 2; i++) {
+        wid = FTL_NUM_WORKERS;
+        ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid > 0 && wid < FTL_NUM_WORKERS,
+                    "READ routes to a read worker");
+        if (wid < FTL_NUM_WORKERS)
+            seen[wid]++;
+    }
+
+    TEST_ASSERT(seen[0] == 0, "mutation worker receives no READ selection");
+    for (u32 i = 1; i < FTL_NUM_WORKERS; i++) {
+        TEST_ASSERT(seen[i] > 0, "READ round-robin covers read worker");
+    }
+
+    teardown(&env);
+}
+
+static void test_mt_debug_snapshot(void)
+{
+    printf("\n=== MT FTL Debug Snapshot ===\n");
+
+    struct test_env env;
+    struct ftl_debug_snapshot snap;
+    memset(&env, 0, sizeof(env));
+    memset(&snap, 0, sizeof(snap));
+
+    int ret = setup(&env);
+    TEST_ASSERT(ret == HFSSS_OK, "setup succeeds");
+    TEST_ASSERT(ftl_debug_snapshot_mt(&env.mt, &snap) == HFSSS_OK,
+                "debug snapshot succeeds");
+    TEST_ASSERT(snap.mutation_worker_id == 0,
+                "debug snapshot reports mutation worker");
+    TEST_ASSERT(snap.read_worker_count == FTL_NUM_WORKERS - 1,
+                "debug snapshot reports read worker count");
+    TEST_ASSERT(snap.open_host_streams == 0,
+                "debug snapshot starts with no open host streams");
 
     teardown(&env);
 }
@@ -235,6 +325,153 @@ static void test_mt_multi_lba(void)
            taa_lookups, taa_conflicts);
 
     ftl_mt_stop(&env.mt);
+    teardown(&env);
+}
+
+static bool poll_completion_spins(struct ftl_mt_ctx *ctx,
+                                  struct io_completion *cpl,
+                                  u32 max_spins)
+{
+    for (u32 i = 0; i < max_spins; i++) {
+        if (ftl_mt_poll_completion(ctx, cpl)) {
+            return true;
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+static void test_mt_configurable_read_workers(void)
+{
+    printf("\n=== MT FTL Configurable Read Workers ===\n");
+
+    struct test_env env;
+    memset(&env, 0, sizeof(env));
+
+    int ret = setup_custom(&env, CH, CHIP, DIE, PLANE, BLKS, PGS,
+                           TOTAL_LBAS, 2);
+    TEST_ASSERT(ret == HFSSS_OK, "setup with two read workers succeeds");
+    TEST_ASSERT(env.mt.read_worker_count == 2,
+                "read worker count follows config");
+
+    struct io_request req;
+    memset(&req, 0, sizeof(req));
+    req.opcode = IO_OP_READ;
+
+    u32 seen[FTL_NUM_WORKERS];
+    memset(seen, 0, sizeof(seen));
+    for (u32 i = 0; i < 8; i++) {
+        u32 wid = FTL_NUM_WORKERS;
+        bool ok = ftl_mt_select_worker_for_test(&env.mt, &req, &wid);
+        TEST_ASSERT(ok && wid >= 1 && wid <= 2,
+                    "READ routes only to configured read workers");
+        if (wid < FTL_NUM_WORKERS)
+            seen[wid]++;
+    }
+    TEST_ASSERT(seen[1] > 0 && seen[2] > 0,
+                "configured read workers both receive reads");
+    for (u32 i = 3; i < FTL_NUM_WORKERS; i++) {
+        TEST_ASSERT(seen[i] == 0,
+                    "unconfigured read worker receives no reads");
+    }
+
+    teardown(&env);
+}
+
+static void test_mt_large_trim_yields_to_queued_write(void)
+{
+    printf("\n=== MT FTL Large TRIM Yields To Queued WRITE ===\n");
+
+    struct test_env env;
+    struct io_completion cpl1, cpl2;
+    uint8_t wbuf[PGSZ];
+    memset(&env, 0, sizeof(env));
+    memset(&cpl1, 0, sizeof(cpl1));
+    memset(&cpl2, 0, sizeof(cpl2));
+    memset(wbuf, 0x5A, sizeof(wbuf));
+
+    int ret = setup_custom(&env, CH, CHIP, DIE, PLANE, BLKS, PGS,
+                           262144, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "large trim setup succeeds");
+    TEST_ASSERT(ftl_mt_start(&env.mt) == HFSSS_OK, "large trim start succeeds");
+
+    struct io_request trim_req;
+    memset(&trim_req, 0, sizeof(trim_req));
+    trim_req.opcode = IO_OP_TRIM;
+    trim_req.lba = 0;
+    trim_req.count = 262144;
+    trim_req.nbd_handle = 100;
+
+    struct io_request write_req;
+    memset(&write_req, 0, sizeof(write_req));
+    write_req.opcode = IO_OP_WRITE;
+    write_req.lba = 0;
+    write_req.count = 1;
+    write_req.data = wbuf;
+    write_req.nbd_handle = 101;
+
+    while (!ftl_mt_submit(&env.mt, &trim_req)) { sched_yield(); }
+    while (!ftl_mt_submit(&env.mt, &write_req)) { sched_yield(); }
+
+    TEST_ASSERT(poll_completion_spins(&env.mt, &cpl1, 10000000),
+                "first completion arrives");
+    TEST_ASSERT(poll_completion_spins(&env.mt, &cpl2, 10000000),
+                "second completion arrives");
+    TEST_ASSERT(cpl1.nbd_handle == 101 && cpl1.status == HFSSS_OK,
+                "queued WRITE completes before large TRIM completion");
+    TEST_ASSERT(cpl2.nbd_handle == 100 && cpl2.status == HFSSS_OK,
+                "large TRIM completes after yielding");
+
+    ftl_mt_stop(&env.mt);
+    teardown(&env);
+}
+
+static void test_mt_gc_pressure_preserves_runtime_live_data(void)
+{
+    printf("\n=== MT FTL GC Pressure Preserves Runtime Live Data ===\n");
+
+    struct test_env env;
+    uint8_t wbuf[PGSZ];
+    uint8_t rbuf[PGSZ];
+    memset(&env, 0, sizeof(env));
+
+    int ret = setup_custom(&env, 1, 1, 1, 1, 16, 4, 256, 0);
+    TEST_ASSERT(ret == HFSSS_OK, "GC-pressure setup succeeds");
+
+    for (u32 lba = 0; lba < 4; lba++) {
+        memset(wbuf, (int)(0x10 + lba), sizeof(wbuf));
+        TEST_ASSERT(ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, lba, wbuf) == HFSSS_OK,
+                    "initial tiny write succeeds");
+    }
+
+    memset(wbuf, 0x20, sizeof(wbuf));
+    TEST_ASSERT(ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, 0, wbuf) == HFSSS_OK,
+                "overwrite LBA0 succeeds");
+    memset(wbuf, 0x21, sizeof(wbuf));
+    TEST_ASSERT(ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, 1, wbuf) == HFSSS_OK,
+                "overwrite LBA1 succeeds");
+    memset(wbuf, 0x22, sizeof(wbuf));
+    TEST_ASSERT(ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, 2, wbuf) == HFSSS_OK,
+                "overwrite LBA2 succeeds");
+    memset(wbuf, 0x23, sizeof(wbuf));
+    TEST_ASSERT(ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, 0, wbuf) == HFSSS_OK,
+                "second overwrite LBA0 closes second DSB");
+
+    mutex_lock(&env.mt.ftl.dsb_mgr.lock, 0);
+    env.mt.ftl.dsb_mgr.free_list = NULL;
+    mutex_unlock(&env.mt.ftl.dsb_mgr.lock);
+
+    memset(wbuf, 0x24, sizeof(wbuf));
+    ret = ftl_write_page_mt(&env.mt.ftl, &env.mt.taa, 1, wbuf);
+    TEST_ASSERT(ret == HFSSS_OK || ret == HFSSS_ERR_NOSPC ||
+                ret == HFSSS_ERR_BUSY || ret == HFSSS_ERR_AGAIN,
+                "pressure write returns without corrupting live data");
+
+    memset(rbuf, 0, sizeof(rbuf));
+    ret = ftl_read_page_mt(&env.mt.ftl, &env.mt.taa, 3, rbuf);
+    TEST_ASSERT(ret == HFSSS_OK && rbuf[0] == 0x13,
+                "live LBA outside overwrite set remains readable after pressure");
+
     teardown(&env);
 }
 
@@ -581,8 +818,13 @@ int main(void)
     printf("========================================\n");
 
     test_mt_init_start_stop();
+    test_mt_role_based_routing();
+    test_mt_debug_snapshot();
     test_mt_single_io();
     test_mt_multi_lba();
+    test_mt_configurable_read_workers();
+    test_mt_large_trim_yields_to_queued_write();
+    test_mt_gc_pressure_preserves_runtime_live_data();
     test_host_read_vs_force_gc_wfq();
     test_idle_gc_yields_on_host_burst();
 

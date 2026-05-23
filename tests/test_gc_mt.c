@@ -392,11 +392,18 @@ static void test_gc_mt_legacy_block_path_after_dsb_detach(void)
     struct ftl_ctx *ftl = &env.mt.ftl;
     struct taa_ctx *taa = &env.mt.taa;
     uint8_t wbuf[PGSZ];
+    u32 order[64];
     int errors = 0;
 
+    for (u32 i = 0; i < 32; i++) {
+        order[i] = i * 2;
+        order[i + 32] = i * 2 + 1;
+    }
+
     for (u32 i = 0; i < 64; i++) {
-        memset(wbuf, (uint8_t)(i & 0xFF), PGSZ);
-        ret = ftl_write_page_mt(ftl, taa, i, wbuf);
+        u32 lba = order[i];
+        memset(wbuf, (uint8_t)(lba & 0xFF), PGSZ);
+        ret = ftl_write_page_mt(ftl, taa, lba, wbuf);
         if (ret != HFSSS_OK) errors++;
     }
     TEST_ASSERT(errors == 0, "initial DSB-backed writes succeed");
@@ -407,8 +414,9 @@ static void test_gc_mt_legacy_block_path_after_dsb_detach(void)
 
     errors = 0;
     for (u32 i = 0; i < 32; i++) {
-        memset(wbuf, (uint8_t)((i + 0x80) & 0xFF), PGSZ);
-        ret = ftl_write_page_mt(ftl, taa, i, wbuf);
+        u32 lba = order[i];
+        memset(wbuf, (uint8_t)((lba + 0x80) & 0xFF), PGSZ);
+        ret = ftl_write_page_mt(ftl, taa, lba, wbuf);
         if (ret != HFSSS_OK) errors++;
     }
     TEST_ASSERT(errors == 0, "overwrite dirties the first DSB stripe");
@@ -434,8 +442,8 @@ static void test_gc_mt_legacy_block_path_after_dsb_detach(void)
     int verify_errors = 0;
     for (u32 i = 0; i < 64; i++) {
         uint8_t expected[PGSZ];
-        uint8_t fill = (i < 32) ? (uint8_t)((i + 0x80) & 0xFF)
-                                : (uint8_t)(i & 0xFF);
+        uint8_t fill = ((i % 2) == 0) ? (uint8_t)((i + 0x80) & 0xFF)
+                                      : (uint8_t)(i & 0xFF);
 
         memset(expected, fill, PGSZ);
         memset(rbuf, 0, sizeof(rbuf));

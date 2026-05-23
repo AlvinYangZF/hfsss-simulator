@@ -4,6 +4,10 @@
 #include "common/common.h"
 #include "common/mutex.h"
 #include "ftl/mapping.h"
+#include "ftl/ftl_map.h"
+#include "ftl/ftl_map_log.h"
+#include "ftl/ftl_trim_log.h"
+#include "ftl/ftl_stream.h"
 #include "ftl/block.h"
 #include "ftl/backend_sched.h"
 #include "ftl/data_superblock.h"
@@ -33,6 +37,7 @@ struct ftl_config {
     u32 gc_threshold;
     u32 gc_hiwater;
     u32 gc_lowater;
+    u32 read_worker_count; /* 0 means default to all non-mutation workers */
 };
 
 /* FTL Statistics */
@@ -54,6 +59,10 @@ struct ftl_stats {
 struct ftl_ctx {
     struct ftl_config config;
     struct mapping_ctx mapping;
+    struct ftl_map_ctx runtime_map;
+    struct ftl_map_log map_log;
+    struct ftl_trim_log trim_log;
+    struct ftl_stream_mgr stream_mgr;
     struct block_mgr block_mgr;
     struct cwb *cwbs;
     u32 cwb_count;

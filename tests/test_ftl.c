@@ -1485,16 +1485,18 @@ static void test_ftl_dsb_write_placement_and_accounting(void)
     ret = ftl_write(&ftl_ctx, 1, sizeof(write_data), write_data);
     TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: overwrite succeeds");
     if (dsb) {
-        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 8,
-                    "dsb-ftl: overwrite keeps valid count stable");
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 7,
+                    "dsb-ftl: overwrite invalidates old stream page");
         TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 1,
                     "dsb-ftl: overwrite increments invalid count");
     }
+    TEST_ASSERT(ftl_ctx.stream_mgr.streams[FTL_STREAM_HOT].open_dsb != NULL,
+                "dsb-ftl: overwrite opens hot stream DSB");
 
     ret = ftl_trim(&ftl_ctx, 2, sizeof(write_data));
     TEST_ASSERT(ret == HFSSS_OK, "dsb-ftl: trim succeeds");
     if (dsb) {
-        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 7,
+        TEST_ASSERT(atomic_load(&dsb->valid_pages) == 6,
                     "dsb-ftl: trim decrements valid count");
         TEST_ASSERT(atomic_load(&dsb->invalid_pages) == 2,
                     "dsb-ftl: trim increments invalid count");

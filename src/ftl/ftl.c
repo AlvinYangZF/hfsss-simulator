@@ -1,4 +1,5 @@
 #include "ftl/ftl.h"
+#include "ftl/ftl_backend_exec.h"
 #include "ftl/io_queue.h"
 #include "common/trace.h"
 #include "common/io_err_trace.h"
@@ -31,12 +32,23 @@
  */
 #define FTL_DISPATCH_SAFETY_RETRIES   2048
 #define FTL_DISPATCH_SAFETY_WAIT_MS   10
+#define FTL_MAP_LOG_DEFAULT_CAPACITY   4096
+#define FTL_TRIM_LOG_DEFAULT_CAPACITY  4096
 
 /* Internal helper functions */
 static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data);
 static int ftl_read_page(struct ftl_ctx *ctx, u64 lba, void *data);
 static void ftl_decode_ppn(union ppn ppn, u32 *channel, u32 *chip, u32 *die, u32 *plane, u32 *block, u32 *page);
 static void ftl_mark_ppn_invalid(struct ftl_ctx *ctx, union ppn ppn);
+static int ftl_runtime_map_rebuild_from_legacy(struct ftl_ctx *ctx);
+static void ftl_append_map_log(struct ftl_ctx *ctx, enum ftl_map_log_op op,
+                               u64 lba, union ppn old_ppn,
+                               union ppn new_ppn);
+static int ftl_prepare_host_stream_open(struct ftl_ctx *ctx,
+                                        struct ftl_stream *stream);
+static void ftl_close_host_streams(struct ftl_ctx *ctx);
+static enum ftl_backend_priority ftl_backend_prio_for_read(die_priority_t prio);
+static enum ftl_backend_priority ftl_backend_prio_for_write(die_priority_t prio);
 static bool ftl_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
                                  union ppn ppn);
 static int ftl_dsb_gc_run(struct ftl_ctx *ctx);
@@ -69,6 +81,96 @@ static void ftl_mark_ppn_invalid(struct ftl_ctx *ctx, union ppn ppn)
     block_mark_page_invalid(&ctx->block_mgr, ch, chip, die, plane, block_id);
 }
 
+static int ftl_runtime_map_rebuild_from_legacy(struct ftl_ctx *ctx)
+{
+    if (!ctx || !ctx->runtime_map.initialized || !ctx->mapping.l2p_table) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 lba = 0; lba < ctx->mapping.l2p_size; lba++) {
+        if (!ctx->mapping.l2p_table[lba].valid) {
+            continue;
+        }
+        int ret = ftl_map_update(&ctx->runtime_map, lba,
+                                 ctx->mapping.l2p_table[lba].ppn, NULL);
+        if (ret != HFSSS_OK) {
+            return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
+static void ftl_append_map_log(struct ftl_ctx *ctx, enum ftl_map_log_op op,
+                               u64 lba, union ppn old_ppn,
+                               union ppn new_ppn)
+{
+    if (!ctx || !ctx->map_log.initialized) {
+        return;
+    }
+
+    (void)ftl_map_log_append(&ctx->map_log, op, lba, old_ppn, new_ppn, NULL);
+}
+
+static int ftl_prepare_host_stream_open(struct ftl_ctx *ctx,
+                                        struct ftl_stream *stream)
+{
+    if (!ctx || !stream) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    if (stream->open_dsb) {
+        return HFSSS_OK;
+    }
+
+    if (ftl_stream_open_host_count(&ctx->stream_mgr) <
+        ctx->stream_mgr.max_open_host_streams) {
+        return HFSSS_OK;
+    }
+
+    struct ftl_stream *victim =
+        ftl_stream_oldest_open_host_stream(&ctx->stream_mgr, stream);
+    if (!victim || !victim->open_dsb) {
+        return HFSSS_OK;
+    }
+
+    int ret = dsb_close(&ctx->dsb_mgr, victim->open_dsb);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+    victim->open_dsb = NULL;
+    return HFSSS_OK;
+}
+
+static void ftl_close_host_streams(struct ftl_ctx *ctx)
+{
+    if (!ctx || !ctx->stream_mgr.initialized) {
+        return;
+    }
+
+    for (u32 i = 0; i < FTL_STREAM_HOST_COUNT; i++) {
+        struct ftl_stream *stream = &ctx->stream_mgr.streams[i];
+        if (stream->open_dsb &&
+            stream->open_dsb->state == FTL_DSB_OPEN) {
+            dsb_close(&ctx->dsb_mgr, stream->open_dsb);
+        }
+        stream->open_dsb = NULL;
+    }
+    ctx->host_open_dsb = NULL;
+}
+
+static enum ftl_backend_priority ftl_backend_prio_for_read(die_priority_t prio)
+{
+    return prio == DIE_PRIO_HOST_READ ? FTL_BACKEND_HOST_READ
+                                      : FTL_BACKEND_GC_RELOCATE_READ;
+}
+
+static enum ftl_backend_priority ftl_backend_prio_for_write(die_priority_t prio)
+{
+    return prio == DIE_PRIO_HOST_WRITE ? FTL_BACKEND_HOST_WRITE
+                                       : FTL_BACKEND_GC_RELOCATE_WRITE;
+}
+
 static bool ftl_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
                                  union ppn ppn)
 {
@@ -98,6 +200,7 @@ static bool ftl_dsb_contains_ppn(const struct ftl_data_superblock *dsb,
 static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
 {
     struct ftl_dsb_write_target target;
+    struct ftl_stream *stream;
     union ppn ppn;
     union ppn old_ppn;
     bool had_old;
@@ -113,14 +216,24 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
     old_ppn.raw = 0;
     had_old = mapping_l2p(&ctx->mapping, lba, &old_ppn) == HFSSS_OK;
 
-    ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    stream = ftl_stream_select_host_write(&ctx->stream_mgr, lba, had_old);
+    if (!stream) {
+        return HFSSS_ERR_INVAL;
+    }
+    ret = ftl_prepare_host_stream_open(ctx, stream);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+
+    ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     if (ret == HFSSS_ERR_NOSPC) {
         ftl_gc_trigger(ctx, GC_TRIGGER_HOST_WRITE);
-        ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     }
     if (ret != HFSSS_OK) {
         return ret;
     }
+    ctx->host_open_dsb = stream->open_dsb;
 
     phys_ch    = target.block->channel;
     phys_chip  = target.block->chip;
@@ -166,27 +279,43 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
                 block_mark_closed(&ctx->block_mgr, target.block);
             }
         }
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
     ret = dsb_account_write(&ctx->dsb_mgr, &target);
     if (ret != HFSSS_OK) {
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
-    /* Update L2P mapping after DSB accounting is visible. */
+    /* Update runtime and legacy L2P mapping after DSB accounting is visible. */
+    ret = ftl_map_update(&ctx->runtime_map, lba, ppn, &old_ppn);
+    if (ret != HFSSS_OK) {
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
+        return ret;
+    }
+
     ret = mapping_update(&ctx->mapping, lba, ppn, NULL);
     if (ret != HFSSS_OK) {
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        if (had_old) {
+            (void)ftl_map_update(&ctx->runtime_map, lba, old_ppn, NULL);
+        } else {
+            (void)ftl_map_trim(&ctx->runtime_map, lba, NULL);
+        }
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
-    ret = dsb_publish_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    ret = dsb_publish_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     if (ret != HFSSS_OK) {
         return ret;
     }
+    ctx->host_open_dsb = stream->open_dsb;
 
     if (had_old) {
         ftl_mark_ppn_invalid(ctx, old_ppn);
@@ -194,6 +323,7 @@ static int ftl_write_page(struct ftl_ctx *ctx, u64 lba, const void *data)
 
     /* Append write operation to superblock journal */
     sb_journal_append(&ctx->sb, JRNL_OP_WRITE, lba, ppn.raw);
+    ftl_append_map_log(ctx, FTL_MAP_LOG_WRITE, lba, old_ppn, ppn);
 
     /* Track host write pages for WAF */
     ctx->stats.host_write_pages++;
@@ -316,6 +446,44 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         return ret;
     }
 
+    ret = ftl_map_init(&ctx->runtime_map, l2p_size);
+    if (ret != HFSSS_OK) {
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+
+    ret = ftl_map_log_init(&ctx->map_log, FTL_MAP_LOG_DEFAULT_CAPACITY);
+    if (ret != HFSSS_OK) {
+        ftl_map_cleanup(&ctx->runtime_map);
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+
+    ret = ftl_trim_log_init(&ctx->trim_log, FTL_TRIM_LOG_DEFAULT_CAPACITY);
+    if (ret != HFSSS_OK) {
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+
+    ret = ftl_stream_mgr_init(&ctx->stream_mgr, FTL_STREAM_HOST_COUNT);
+    if (ret != HFSSS_OK) {
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
+        mapping_cleanup(&ctx->mapping);
+        free(ctx->cwbs);
+        mutex_cleanup(&ctx->lock);
+        return ret;
+    }
+
     /* Calculate over-provisioned blocks */
     total_blocks = (u64)config->channel_count * config->chips_per_channel *
                    config->dies_per_chip * config->planes_per_die *
@@ -329,6 +497,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
     ret = block_mgr_init(&ctx->block_mgr, config->channel_count, config->chips_per_channel,
                          config->dies_per_chip, config->planes_per_die, config->blocks_per_plane);
     if (ret != HFSSS_OK) {
+        ftl_map_cleanup(&ctx->runtime_map);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_trim_log_cleanup(&ctx->trim_log);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -361,6 +532,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
     ret = sb_init(&ctx->sb, &ctx->block_mgr, hal, config);
     if (ret != HFSSS_OK) {
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -371,6 +545,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
     if (ret != HFSSS_OK) {
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -382,6 +559,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         backend_sched_cleanup(&ctx->backend_sched);
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -398,12 +578,31 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
             backend_sched_cleanup(&ctx->backend_sched);
             sb_cleanup(&ctx->sb);
             block_mgr_cleanup(&ctx->block_mgr);
+            ftl_trim_log_cleanup(&ctx->trim_log);
+            ftl_map_log_cleanup(&ctx->map_log);
+            ftl_map_cleanup(&ctx->runtime_map);
             mapping_cleanup(&ctx->mapping);
             free(ctx->cwbs);
             mutex_cleanup(&ctx->lock);
             return ret;
         }
         ctx->host_open_dsb = ctx->dsb_mgr.open_list;
+        ctx->stream_mgr.streams[FTL_STREAM_DEFAULT].open_dsb =
+            ctx->host_open_dsb;
+        ret = ftl_runtime_map_rebuild_from_legacy(ctx);
+        if (ret != HFSSS_OK) {
+            dsb_mgr_cleanup(&ctx->dsb_mgr);
+            backend_sched_cleanup(&ctx->backend_sched);
+            sb_cleanup(&ctx->sb);
+            block_mgr_cleanup(&ctx->block_mgr);
+            ftl_trim_log_cleanup(&ctx->trim_log);
+            ftl_map_log_cleanup(&ctx->map_log);
+            ftl_map_cleanup(&ctx->runtime_map);
+            mapping_cleanup(&ctx->mapping);
+            free(ctx->cwbs);
+            mutex_cleanup(&ctx->lock);
+            return ret;
+        }
     }
 
     /* Initialize GC */
@@ -414,12 +613,17 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         backend_sched_cleanup(&ctx->backend_sched);
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
         return ret;
     }
     gc_attach_dsb(&ctx->gc, &ctx->dsb_mgr, &ctx->gc_open_dsb);
+    gc_attach_runtime_map(&ctx->gc, &ctx->runtime_map);
+    gc_attach_map_log(&ctx->gc, &ctx->map_log);
 
     /* Initialize other components */
     ret = wear_level_init(&ctx->wl);
@@ -429,6 +633,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         backend_sched_cleanup(&ctx->backend_sched);
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -443,6 +650,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         backend_sched_cleanup(&ctx->backend_sched);
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -458,6 +668,9 @@ int ftl_init(struct ftl_ctx *ctx, struct ftl_config *config, struct hal_ctx *hal
         backend_sched_cleanup(&ctx->backend_sched);
         sb_cleanup(&ctx->sb);
         block_mgr_cleanup(&ctx->block_mgr);
+        ftl_trim_log_cleanup(&ctx->trim_log);
+        ftl_map_log_cleanup(&ctx->map_log);
+        ftl_map_cleanup(&ctx->runtime_map);
         mapping_cleanup(&ctx->mapping);
         free(ctx->cwbs);
         mutex_cleanup(&ctx->lock);
@@ -495,6 +708,10 @@ void ftl_cleanup(struct ftl_ctx *ctx)
     backend_sched_cleanup(&ctx->backend_sched);
     sb_cleanup(&ctx->sb);
     block_mgr_cleanup(&ctx->block_mgr);
+    ftl_stream_mgr_cleanup(&ctx->stream_mgr);
+    ftl_trim_log_cleanup(&ctx->trim_log);
+    ftl_map_log_cleanup(&ctx->map_log);
+    ftl_map_cleanup(&ctx->runtime_map);
     mapping_cleanup(&ctx->mapping);
     for (u32 i = 0; i < ctx->cwb_count; i++) {
         pthread_mutex_destroy(&ctx->cwbs[i].lock);
@@ -609,15 +826,24 @@ int ftl_trim(struct ftl_ctx *ctx, u64 lba, u32 len)
     pages = (len + ctx->config.page_size - 1) / ctx->config.page_size;
 
     mutex_lock(&ctx->lock, 0);
+    (void)ftl_trim_log_append(&ctx->trim_log, lba, pages);
 
     /* Unmap each page, marking the superseded physical page as invalid
      * so GC victim selection has accurate invalid-page counts. */
     for (i = 0; i < pages; i++) {
         union ppn ppn;
+        union ppn zero;
+        bool had_mapping = false;
+        zero.raw = 0;
         if (mapping_l2p(&ctx->mapping, lba + i, &ppn) == HFSSS_OK) {
             ftl_mark_ppn_invalid(ctx, ppn);
+            had_mapping = true;
         }
+        (void)ftl_map_trim(&ctx->runtime_map, lba + i, NULL);
         ret = mapping_remove(&ctx->mapping, lba + i);
+        if (had_mapping) {
+            ftl_append_map_log(ctx, FTL_MAP_LOG_TRIM, lba + i, ppn, zero);
+        }
         /* Ignore error - page may not be mapped */
         (void)ret;
     }
@@ -656,10 +882,7 @@ int ftl_flush(struct ftl_ctx *ctx)
         }
     }
 
-    if (ctx->host_open_dsb && ctx->host_open_dsb->state == FTL_DSB_OPEN) {
-        dsb_close(&ctx->dsb_mgr, ctx->host_open_dsb);
-        ctx->host_open_dsb = NULL;
-    }
+    ftl_close_host_streams(ctx);
     if (ctx->gc_open_dsb && ctx->gc_open_dsb->state == FTL_DSB_OPEN) {
         dsb_close(&ctx->dsb_mgr, ctx->gc_open_dsb);
         ctx->gc_open_dsb = NULL;
@@ -934,7 +1157,7 @@ int ftl_read_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                         u64 lba, void *data, die_priority_t prio)
 {
     union ppn ppn;
-    u32 ch, chip, die, plane, block, page;
+    u32 ch, chip, die;
     int ret;
     int retry_count;
 
@@ -942,8 +1165,12 @@ int ftl_read_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
         return HFSSS_ERR_INVAL;
     }
 
-    /* Look up L2P mapping via TAA (shard-locked, not global lock) */
-    ret = taa_lookup(taa, lba, &ppn);
+    /* Runtime map is the MT read source; TAA fallback keeps older tests
+     * that seed TAA directly working during the transition. */
+    ret = ftl_map_lookup(&ctx->runtime_map, lba, &ppn);
+    if (ret != HFSSS_OK) {
+        ret = taa_lookup(taa, lba, &ppn);
+    }
     if (ret != HFSSS_OK) {
         return ret;
     }
@@ -954,7 +1181,7 @@ int ftl_read_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
 #endif
 
     /* Decode PPN */
-    ftl_decode_ppn(ppn, &ch, &chip, &die, &plane, &block, &page);
+    ftl_decode_ppn(ppn, &ch, &chip, &die, NULL, NULL, NULL);
 
     /*
      * Submit + dispatcher-driven wait on transient die-busy. The loop
@@ -970,8 +1197,8 @@ int ftl_read_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
         TRACE_EMIT(TRACE_POINT_T4_PRE_HAL, (uint32_t)IO_OP_READ, lba,
                    (uint64_t)ppn.raw, 0, 0);
 #endif
-        ret = hal_nand_read_sync(ctx->hal, ch, chip, die, plane,
-                                  block, page, data, NULL);
+        ret = ftl_backend_submit_read(ctx, ppn, data, NULL,
+                                      ftl_backend_prio_for_read(prio));
 
         if (ret == HFSSS_OK) {
             if (retry_count > 0) {
@@ -1017,13 +1244,13 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                          u64 lba, const void *data, die_priority_t prio)
 {
     struct ftl_dsb_write_target target;
+    struct ftl_stream *stream;
     union ppn ppn;
     union ppn old_ppn;
     bool had_old;
     u32 phys_ch;
     u32 phys_chip;
     u32 phys_die;
-    u32 phys_plane;
     int ret;
     int write_retry;
 
@@ -1039,23 +1266,36 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
     }
 
     old_ppn.raw = 0;
-    had_old = taa_lookup(taa, lba, &old_ppn) == HFSSS_OK;
+    had_old = ftl_map_lookup(&ctx->runtime_map, lba, &old_ppn) == HFSSS_OK;
+    if (!had_old) {
+        had_old = taa_lookup(taa, lba, &old_ppn) == HFSSS_OK;
+    }
 
-    ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    stream = ftl_stream_select_host_write(&ctx->stream_mgr, lba, had_old);
+    if (!stream) {
+        return HFSSS_ERR_INVAL;
+    }
+    ret = ftl_prepare_host_stream_open(ctx, stream);
+    if (ret != HFSSS_OK) {
+        return ret;
+    }
+
+    ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     if (ret == HFSSS_ERR_NOSPC) {
-        ftl_gc_trigger(ctx, GC_TRIGGER_HOST_WRITE);
-        ret = dsb_reserve_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        gc_set_trigger(&ctx->gc, GC_TRIGGER_HOST_WRITE);
+        (void)gc_run_mt(&ctx->gc, &ctx->block_mgr, taa, ctx->hal);
+        ret = dsb_reserve_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     }
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=reserve-dsb lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
         return ret;
     }
+    ctx->host_open_dsb = stream->open_dsb;
 
     phys_ch    = target.block->channel;
     phys_chip  = target.block->chip;
     phys_die   = target.block->die;
-    phys_plane = target.block->plane;
     ppn = target.ppn;
 
 #ifdef HFSSS_DEBUG_TRACE
@@ -1078,10 +1318,8 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                        (uint64_t)ppn.raw, crc, 0);
         }
 #endif
-        ret = hal_nand_program_sync(ctx->hal, phys_ch, phys_chip,
-                                     phys_die, phys_plane,
-                                     target.block->block_id,
-                                     target.page, data, NULL);
+        ret = ftl_backend_submit_program(ctx, ppn, data, NULL,
+                                         ftl_backend_prio_for_write(prio));
 
         if (ret == HFSSS_OK) {
             break;
@@ -1119,7 +1357,8 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                 block_mark_closed(&ctx->block_mgr, target.block);
             }
         }
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
@@ -1127,29 +1366,47 @@ int ftl_write_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=account-dsb lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
-    /* Update L2P mapping via TAA after DSB accounting is visible. */
+    /* Update runtime map first, then mirror into TAA for GC scanning. */
+    ret = ftl_map_update(&ctx->runtime_map, lba, ppn, &old_ppn);
+    if (ret != HFSSS_OK) {
+        IO_ERR_TRACE("L=ftl_write_page_mt site=runtime-map-update lba=%llu rc=%d",
+                     (unsigned long long)lba, ret);
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
+        return ret;
+    }
+
     ret = taa_update(taa, lba, ppn, NULL);
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=taa-update lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
-        dsb_cancel_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+        if (had_old) {
+            (void)ftl_map_update(&ctx->runtime_map, lba, old_ppn, NULL);
+        } else {
+            (void)ftl_map_trim(&ctx->runtime_map, lba, NULL);
+        }
+        dsb_cancel_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
+        ctx->host_open_dsb = stream->open_dsb;
         return ret;
     }
 
-    ret = dsb_publish_write(&ctx->dsb_mgr, &ctx->host_open_dsb, &target);
+    ret = dsb_publish_write(&ctx->dsb_mgr, &stream->open_dsb, &target);
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_write_page_mt site=commit-dsb lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
         return ret;
     }
+    ctx->host_open_dsb = stream->open_dsb;
 
     if (had_old) {
         ftl_mark_ppn_invalid(ctx, old_ppn);
     }
+    ftl_append_map_log(ctx, FTL_MAP_LOG_WRITE, lba, old_ppn, ppn);
 
     /* Track host write pages for WAF */
     ctx->stats.host_write_pages++;
@@ -1186,7 +1443,9 @@ int ftl_trim_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
                         u64 lba, die_priority_t prio)
 {
     union ppn ppn;
+    union ppn zero;
     int ret;
+    bool had_mapping = false;
     (void)prio;  /* trim path does not contend on die-busy today;
                   * priority is reserved for future async-trim variants. */
 
@@ -1196,10 +1455,15 @@ int ftl_trim_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
         return HFSSS_ERR_INVAL;
     }
 
-    /* Look up via TAA to find current physical page */
-    ret = taa_lookup(taa, lba, &ppn);
+    /* Trim runtime map first, then mirror into TAA for GC scanning. */
+    zero.raw = 0;
+    ret = ftl_map_trim(&ctx->runtime_map, lba, &ppn);
+    if (ret != HFSSS_OK) {
+        ret = taa_lookup(taa, lba, &ppn);
+    }
     if (ret == HFSSS_OK) {
         ftl_mark_ppn_invalid(ctx, ppn);
+        had_mapping = true;
     }
 
     /* Remove mapping via TAA */
@@ -1212,6 +1476,9 @@ int ftl_trim_page_mt_ex(struct ftl_ctx *ctx, struct taa_ctx *taa,
     if (ret != HFSSS_OK) {
         IO_ERR_TRACE("L=ftl_trim_page_mt site=taa-remove lba=%llu rc=%d",
                      (unsigned long long)lba, ret);
+    } else if (had_mapping) {
+        (void)ftl_trim_log_append(&ctx->trim_log, lba, 1);
+        ftl_append_map_log(ctx, FTL_MAP_LOG_TRIM, lba, ppn, zero);
     }
     return ret;
 }

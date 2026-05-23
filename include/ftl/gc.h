@@ -8,6 +8,8 @@
 
 struct ftl_dsb_mgr;
 struct ftl_data_superblock;
+struct ftl_map_ctx;
+struct ftl_map_log;
 
 /*
  * Optional duty-cycle admission callback. The FTL does not link the
@@ -81,6 +83,8 @@ struct gc_ctx {
 
     struct ftl_dsb_mgr *dsb_mgr;
     struct ftl_data_superblock **gc_open_dsb;
+    struct ftl_map_ctx *runtime_map;
+    struct ftl_map_log *map_log;
 };
 
 /* Function Prototypes */
@@ -111,6 +115,8 @@ void gc_attach_admit_cb(struct gc_ctx *ctx,
                         gc_admit_gc_fn fn, void *cb_ctx);
 void gc_attach_dsb(struct gc_ctx *ctx, struct ftl_dsb_mgr *dsb_mgr,
                    struct ftl_data_superblock **gc_open_dsb);
+void gc_attach_runtime_map(struct gc_ctx *ctx, struct ftl_map_ctx *runtime_map);
+void gc_attach_map_log(struct gc_ctx *ctx, struct ftl_map_log *map_log);
 
 /* MT-aware GC: uses TAA for valid page lookup instead of global mapping */
 struct taa_ctx;  /* forward declaration */

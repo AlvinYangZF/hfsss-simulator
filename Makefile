@@ -155,6 +155,11 @@ STRESS_STABILITY = $(BIN_DIR)/stress_stability
 TEST_LARGE_CAP = $(BIN_DIR)/test_large_capacity
 TEST_IO_QUEUE = $(BIN_DIR)/test_io_queue
 TEST_TAA = $(BIN_DIR)/test_taa
+TEST_FTL_MAP = $(BIN_DIR)/test_ftl_map
+TEST_FTL_MAP_LOG = $(BIN_DIR)/test_ftl_map_log
+TEST_FTL_TRIM_LOG = $(BIN_DIR)/test_ftl_trim_log
+TEST_FTL_STREAM = $(BIN_DIR)/test_ftl_stream
+TEST_FTL_BACKEND_EXEC = $(BIN_DIR)/test_ftl_backend_exec
 TEST_TRACE = $(BIN_DIR)/test_trace
 TEST_MT_FTL = $(BIN_DIR)/test_mt_ftl
 TEST_GC_MT = $(BIN_DIR)/test_gc_mt
@@ -230,6 +235,11 @@ COVERAGE_UT_BINS = $(COVERAGE_BIN_DIR)/test_common $(COVERAGE_BIN_DIR)/test_medi
 	$(COVERAGE_BIN_DIR)/stress_enterprise $(COVERAGE_BIN_DIR)/test_proc_interface \
 	$(COVERAGE_BIN_DIR)/stress_stability $(COVERAGE_BIN_DIR)/test_large_capacity \
 	$(COVERAGE_BIN_DIR)/test_io_queue $(COVERAGE_BIN_DIR)/test_taa \
+	$(COVERAGE_BIN_DIR)/test_ftl_map \
+	$(COVERAGE_BIN_DIR)/test_ftl_map_log \
+	$(COVERAGE_BIN_DIR)/test_ftl_trim_log \
+	$(COVERAGE_BIN_DIR)/test_ftl_stream \
+	$(COVERAGE_BIN_DIR)/test_ftl_backend_exec \
 	$(COVERAGE_BIN_DIR)/test_mt_ftl $(COVERAGE_BIN_DIR)/test_gc_mt \
 	$(COVERAGE_BIN_DIR)/test_inflight_pool \
 	$(COVERAGE_BIN_DIR)/test_msgqueue \
@@ -269,7 +279,7 @@ COVERAGE_BINS = $(COVERAGE_UT_BINS) $(COVERAGE_E2E_BINS)
 	qemu-blackbox qemu-blackbox-list qemu-blackbox-ci qemu-blackbox-soak pre-checkin \
 	setup-guest
 
-all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_DATA_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(TEST_BACKEND_SCHED) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
+all: directories $(LIBHFSSS_COMMON) $(LIBHFSSS_MEDIA) $(LIBHFSSS_HAL) $(LIBHFSSS_FTL) $(LIBHFSSS_CTRL) $(LIBHFSSS_PCIE) $(LIBHFSSS_SSSIM) $(LIBHFSSS_PERF) $(TEST_COMMON) $(TEST_MEDIA) $(TEST_TIMING_JITTER) $(TEST_RETENTION) $(TEST_STRESS_BURN_IN) $(TEST_HAL) $(TEST_FTL) $(TEST_CTRL) $(TEST_SHMEM_IF) $(TEST_PCIE) $(TEST_SSSIM) $(TEST_NVME_USPACE) $(TEST_BOOT) $(TEST_NOR) $(TEST_FTL_REL) $(TEST_RT) $(TEST_OOB) $(TEST_CONFIG) $(TEST_FAULT) $(TEST_RELIABILITY) $(TEST_PERF) $(TEST_DSM) $(TEST_PRP) $(STRESS_RW) $(STRESS_MIXED) $(STRESS_MIXED_TRIM) $(HFSSS_CTRL) $(TEST_FTL_INT) $(STRESS_ADMIN_MIX) $(TEST_SB) $(TEST_DATA_SB) $(TEST_POWER_CYCLE) $(TEST_FOUNDATION) $(TEST_T10PI) $(SYSTEST_DI) $(SYSTEST_NC) $(SYSTEST_EB) $(SYSTEST_PS) $(SYSTEST_WG) $(SYSTEST_PR) $(TEST_UPLP) $(TEST_QOS) $(TEST_SECURITY) $(TEST_MULTI_NS) $(TEST_THERMAL_TEL) $(STRESS_ENTERPRISE) $(TEST_PROC) $(STRESS_STABILITY) $(HFSSS_IMG_EXPORT) $(HFSSS_NBD) $(TEST_LARGE_CAP) $(TEST_IO_QUEUE) $(TEST_TAA) $(TEST_FTL_MAP) $(TEST_FTL_MAP_LOG) $(TEST_FTL_TRIM_LOG) $(TEST_FTL_STREAM) $(TEST_FTL_BACKEND_EXEC) $(TEST_TRACE) $(TEST_MT_FTL) $(TEST_GC_MT) $(TEST_INFLIGHT) $(TEST_MSGQ) $(TEST_NVME_ADMIN) $(TEST_NVME_IO) $(TEST_CMD_INTEG_BASIC) $(TEST_CMD_INTEG_MID) $(TEST_CMD_INTEG_HEAVY) $(TEST_CMD_ENGINE_NOTIFIER) $(TEST_DIE_DISPATCHER_UNIT) $(TEST_DIE_DISPATCHER_MT) $(TEST_DIE_DISPATCHER_ENGINE) $(TEST_DIE_DISPATCHER_FAULTS) $(TEST_TICKET_LOCK) $(TEST_PROFILE_MATRIX) $(TEST_MP_CONCURRENCY) $(TEST_CHANNEL_WORKER) $(TEST_BACKEND_SCHED) $(BENCH_CQ) $(SYSTEST_NVME_CLI) $(SYSTEST_FIO_COMPAT) $(SYSTEST_PHASE7_INT) $(TEST_RESET_ABORT_RACE) $(TEST_FTL_PROFILE) $(TEST_SSSIM_PROFILE) $(FTL_MFC_REPRO)
 	@echo "========================================"
 	@echo "HFSSS build complete!"
 	@echo "========================================"
@@ -288,7 +298,7 @@ directories:
 	@mkdir -p $(BIN_DIR)
 
 # Common library
-$(BUILD_DIR)/common/%.o: $(SRC_DIR)/common/%.c
+$(BUILD_DIR)/common/%.o: $(SRC_DIR)/common/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -297,7 +307,7 @@ $(LIBHFSSS_COMMON): $(COMMON_OBJS)
 	@ar rcs $@ $(COMMON_OBJS)
 
 # Media library
-$(BUILD_DIR)/media/%.o: $(SRC_DIR)/media/%.c
+$(BUILD_DIR)/media/%.o: $(SRC_DIR)/media/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -306,7 +316,7 @@ $(LIBHFSSS_MEDIA): $(MEDIA_OBJS)
 	@ar rcs $@ $(MEDIA_OBJS)
 
 # HAL library
-$(BUILD_DIR)/hal/%.o: $(SRC_DIR)/hal/%.c
+$(BUILD_DIR)/hal/%.o: $(SRC_DIR)/hal/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -315,7 +325,7 @@ $(LIBHFSSS_HAL): $(HAL_OBJS)
 	@ar rcs $@ $(HAL_OBJS)
 
 # FTL library
-$(BUILD_DIR)/ftl/%.o: $(SRC_DIR)/ftl/%.c
+$(BUILD_DIR)/ftl/%.o: $(SRC_DIR)/ftl/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -324,7 +334,7 @@ $(LIBHFSSS_FTL): $(FTL_OBJS)
 	@ar rcs $@ $(FTL_OBJS)
 
 # Controller library
-$(BUILD_DIR)/controller/%.o: $(SRC_DIR)/controller/%.c
+$(BUILD_DIR)/controller/%.o: $(SRC_DIR)/controller/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -333,7 +343,7 @@ $(LIBHFSSS_CTRL): $(CTRL_OBJS)
 	@ar rcs $@ $(CTRL_OBJS)
 
 # PCIe/NVMe library
-$(BUILD_DIR)/pcie/%.o: $(SRC_DIR)/pcie/%.c
+$(BUILD_DIR)/pcie/%.o: $(SRC_DIR)/pcie/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -342,7 +352,7 @@ $(LIBHFSSS_PCIE): $(PCIE_OBJS)
 	@ar rcs $@ $(PCIE_OBJS)
 
 # SSSIM library
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -351,7 +361,7 @@ $(LIBHFSSS_SSSIM): $(SSSIM_OBJS)
 	@ar rcs $@ $(SSSIM_OBJS)
 
 # Perf validation library
-$(BUILD_DIR)/perf/%.o: $(SRC_DIR)/perf/%.c
+$(BUILD_DIR)/perf/%.o: $(SRC_DIR)/perf/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -596,6 +606,26 @@ $(TEST_TAA): $(TEST_DIR)/test_taa.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
 
+$(TEST_FTL_MAP): $(TEST_DIR)/test_ftl_map.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_MAP_LOG): $(TEST_DIR)/test_ftl_map_log.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_TRIM_LOG): $(TEST_DIR)/test_ftl_trim_log.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_STREAM): $(TEST_DIR)/test_ftl_stream.c $(LIBHFSSS_FTL) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-common -lm $(LDFLAGS)
+
+$(TEST_FTL_BACKEND_EXEC): $(TEST_DIR)/test_ftl_backend_exec.c $(LIBHFSSS_FTL) $(LIBHFSSS_HAL) $(LIBHFSSS_MEDIA) $(LIBHFSSS_COMMON)
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
+
 $(TEST_TRACE): $(TEST_DIR)/test_trace.c $(LIBHFSSS_COMMON)
 	@mkdir -p $(BIN_DIR)
 	@$(CC) $(CFLAGS) $(TEST_DIR)/test_trace.c -o $@ -L$(LIB_DIR) -lhfsss-common $(LDFLAGS)
@@ -673,7 +703,7 @@ $(TEST_LARGE_CAP): $(TEST_DIR)/test_large_capacity.c $(LIBHFSSS_PCIE) $(LIBHFSSS
 	@$(CC) $(CFLAGS) $< -o $@ -L$(LIB_DIR) -lhfsss-pcie -lhfsss-sssim -lhfsss-controller -lhfsss-ftl -lhfsss-hal -lhfsss-media -lhfsss-common -lm $(LDFLAGS)
 
 # vhost library objects
-$(BUILD_DIR)/vhost/%.o: $(SRC_DIR)/vhost/%.c
+$(BUILD_DIR)/vhost/%.o: $(SRC_DIR)/vhost/%.c | directories
 	@echo "  CC      $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -863,6 +893,16 @@ test: all
 	@$(TEST_T10PI)
 	@echo ""
 	@$(TEST_UPLP)
+	@echo ""
+	@$(TEST_FTL_MAP)
+	@echo ""
+	@$(TEST_FTL_MAP_LOG)
+	@echo ""
+	@$(TEST_FTL_TRIM_LOG)
+	@echo ""
+	@$(TEST_FTL_STREAM)
+	@echo ""
+	@$(TEST_FTL_BACKEND_EXEC)
 	@echo ""
 	@$(TEST_QOS)
 	@echo ""
