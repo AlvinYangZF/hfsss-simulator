@@ -10,6 +10,8 @@
 
 **Reference:** This plan is intentionally separate from `docs/superpowers/plans/2026-05-23-single-ftl-read-write-split-dsb.md`.
 
+**Ordering with Single-FTL Split Plan:** If this dump plan is implemented after `2026-05-23-single-ftl-read-write-split-dsb.md`, per-stream open DSB pointers are runtime placement hints, not authoritative rebuild metadata. Version 1 live dumps exclude those open DSB pointers unless a future `FTL_DUMP_INCLUDE_RUNTIME_DEBUG` flag is added. Rebuild derives P2L and live counts from L2P, ordered map/journal records, and TRIM state; it must not require open DSB pointers.
+
 **Scope Boundaries:**
 - This plan does not modify normal power-on recovery, checkpoint selection, or power-loss paths.
 - This plan does not make P2L persistent authoritative metadata.
@@ -94,7 +96,7 @@ struct ftl_dump_section_header {
 The file starts with:
 
 ```c
-#define FTL_DUMP_MAGIC 0x44505446u /* "FTPD" little-endian in memory */
+#define FTL_DUMP_MAGIC 0x44505446u /* little-endian bytes: "FTPD" */
 #define FTL_DUMP_VERSION 1u
 
 struct ftl_dump_file_header {
@@ -110,6 +112,14 @@ struct ftl_dump_file_header {
     u32 header_crc32;
 };
 ```
+
+### CRC Scope
+
+All dump integers are serialized little-endian. CRC fields are computed after all non-CRC fields are populated.
+
+- `ftl_dump_file_header.header_crc32` covers exactly `header_size` bytes of the file header with `header_crc32` set to zero for the calculation.
+- `ftl_dump_section_header.crc32` covers the section payload bytes only, not the section header.
+- A reader validates the file header first, then each section header's bounds, then the payload CRC.
 
 Section types:
 
@@ -587,6 +597,15 @@ struct ftl_dump_map_page_record {
     u32 entry_count;
     struct ftl_dump_map_page_entry entries[FTL_DUMP_MAP_PAGE_ENTRIES];
 };
+```
+
+Serialization rule:
+
+```text
+Version 1 writes the full fixed-size ftl_dump_map_page_record, including all 512 entries.
+entry_count is the number of meaningful entries starting at entries[0].
+entries at indexes entry_count..511 must be zero-filled and ignored by readers.
+writers reject entry_count > FTL_DUMP_MAP_PAGE_ENTRIES; readers treat it as corrupt input.
 ```
 
 - [ ] **Step 3: Implement page application**
@@ -1234,18 +1253,20 @@ For current legacy mapping:
 
 ```text
 take ctx->lock
-copy L2P live records
-copy available journal records
+copy bounded snapshot metadata and stable map/journal references
 release ctx->lock
 ```
+
+The lock is a metadata freeze, not a serialization window. The implementation must not hold `ctx->lock` while writing the final dump buffer for a large L2P image. Under the lock, copy only bounded metadata or capture stable page pointers/references needed for a consistent snapshot; release the lock before CRC calculation, section encoding, file IO, or any O(total_lbas) serialization. If a flat legacy map requires a deep copy under lock, gate that path to debug or small-capacity configurations and return `HFSSS_ERR_NOTSUP` for large configurations until a page/pointer snapshot path exists.
 
 For future single-mutation-worker map:
 
 ```text
 enqueue dump barrier to mutation worker
-worker copies L2P/map pages/log/trim state at one sequence
-worker returns snapshot buffer
+worker returns snapshot descriptor at one sequence
 ```
+
+The mutation-worker barrier follows the same rule: it returns a snapshot descriptor or bounded buffer assembled from bounded critical sections. Heavy serialization runs outside the mutation worker.
 
 This phase implements the legacy lock path and leaves the mutation-worker barrier path behind a helper stub that returns `HFSSS_ERR_NOTSUP` until the single FTL refactor lands.
 
