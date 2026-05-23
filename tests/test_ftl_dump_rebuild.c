@@ -57,9 +57,37 @@ static void test_multilevel_map_page_rebuild(void)
     ftl_dump_rebuild_cleanup(&rebuild);
 }
 
+static void test_write_trim_log_sequence_ordering(void)
+{
+    struct ftl_dump_rebuild_ctx rebuild;
+    struct ftl_dump_map_log_record log[3];
+    union ppn ppn;
+
+    memset(&rebuild, 0, sizeof(rebuild));
+    memset(log, 0, sizeof(log));
+    log[0].op = FTL_DUMP_LOG_WRITE;
+    log[0].lba = 9;
+    log[0].new_ppn_raw = 0x900;
+    log[0].sequence = 10;
+    log[1].op = FTL_DUMP_LOG_TRIM;
+    log[1].lba = 9;
+    log[1].sequence = 11;
+    log[2].op = FTL_DUMP_LOG_WRITE;
+    log[2].lba = 9;
+    log[2].new_ppn_raw = 0x901;
+    log[2].sequence = 12;
+
+    assert(ftl_dump_rebuild_init(&rebuild, 128) == HFSSS_OK);
+    assert(ftl_dump_rebuild_apply_map_log(&rebuild, log, 3) == HFSSS_OK);
+    assert(ftl_dump_rebuild_lookup(&rebuild, 9, &ppn) == HFSSS_OK);
+    assert(ppn.raw == 0x901);
+    ftl_dump_rebuild_cleanup(&rebuild);
+}
+
 int main(void)
 {
     test_flat_l2p_dump_round_trip();
     test_multilevel_map_page_rebuild();
+    test_write_trim_log_sequence_ordering();
     return 0;
 }

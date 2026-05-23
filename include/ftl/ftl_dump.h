@@ -82,6 +82,29 @@ struct ftl_dump_map_page_record {
     struct ftl_dump_map_page_entry entries[FTL_DUMP_MAP_PAGE_ENTRIES];
 };
 
+enum ftl_dump_log_op {
+    FTL_DUMP_LOG_WRITE = 1,
+    FTL_DUMP_LOG_TRIM = 2,
+    FTL_DUMP_LOG_GC_REMAP = 3,
+    FTL_DUMP_LOG_GC_SKIP = 4,
+};
+
+enum ftl_dump_log_flags {
+    FTL_DUMP_LOG_FLAG_FORCE = 1u << 0,
+};
+
+struct ftl_dump_map_log_record {
+    u64 sequence;
+    enum ftl_dump_log_op op;
+    u64 lba;
+    u32 count;
+    u64 old_ppn_raw;
+    u64 new_ppn_raw;
+    u32 stream_id;
+    u32 flags;
+    u64 dsb_id;
+};
+
 struct ftl_dump_rebuild_entry {
     u64 ppn_raw;
     u64 sequence;
@@ -120,6 +143,9 @@ int ftl_dump_rebuild_apply_map_pages(
     u64 dir_count,
     const struct ftl_dump_map_page_record *pages,
     u64 page_count);
+int ftl_dump_rebuild_apply_map_log(struct ftl_dump_rebuild_ctx *ctx,
+                                   const struct ftl_dump_map_log_record *records,
+                                   u64 count);
 int ftl_dump_rebuild_lookup(struct ftl_dump_rebuild_ctx *ctx,
                             u64 lba, union ppn *ppn_out);
 

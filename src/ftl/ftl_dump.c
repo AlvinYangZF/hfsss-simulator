@@ -24,6 +24,32 @@ static int ftl_dump_rebuild_apply_raw(struct ftl_dump_rebuild_ctx *ctx,
     return HFSSS_OK;
 }
 
+static int ftl_dump_rebuild_clear_range(struct ftl_dump_rebuild_ctx *ctx,
+                                        u64 start_lba, u64 count,
+                                        u64 sequence)
+{
+    if (!ctx || !ctx->initialized || count == 0) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 i = 0; i < count; i++) {
+        u64 lba = start_lba + i;
+        int ret;
+
+        if (lba < start_lba || lba >= ctx->total_lbas) {
+            ctx->skipped_records++;
+            continue;
+        }
+
+        ret = ftl_dump_rebuild_apply_raw(ctx, lba, 0, sequence);
+        if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+            return ret;
+        }
+    }
+
+    return HFSSS_OK;
+}
+
 static const struct ftl_dump_map_dir_record *ftl_dump_find_map_dir(
     const struct ftl_dump_map_dir_record *dirs, u64 dir_count,
     const struct ftl_dump_map_page_record *page)
@@ -261,6 +287,75 @@ int ftl_dump_rebuild_apply_map_pages(
             default:
                 return HFSSS_ERR_INVAL;
             }
+        }
+    }
+
+    return HFSSS_OK;
+}
+
+int ftl_dump_rebuild_apply_map_log(struct ftl_dump_rebuild_ctx *ctx,
+                                   const struct ftl_dump_map_log_record *records,
+                                   u64 count)
+{
+    if (!ctx || !ctx->initialized || (!records && count != 0)) {
+        return HFSSS_ERR_INVAL;
+    }
+
+    for (u64 i = 0; i < count; i++) {
+        const struct ftl_dump_map_log_record *record = &records[i];
+        u32 op_count = record->count ? record->count : 1;
+        int ret;
+
+        if (record->lba >= ctx->total_lbas) {
+            ctx->skipped_records++;
+            continue;
+        }
+
+        switch (record->op) {
+        case FTL_DUMP_LOG_WRITE:
+            ret = ftl_dump_rebuild_apply_raw(ctx, record->lba,
+                                             record->new_ppn_raw,
+                                             record->sequence);
+            if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+                return ret;
+            }
+            break;
+        case FTL_DUMP_LOG_TRIM:
+            ret = ftl_dump_rebuild_clear_range(ctx, record->lba, op_count,
+                                               record->sequence);
+            if (ret != HFSSS_OK) {
+                return ret;
+            }
+            break;
+        case FTL_DUMP_LOG_GC_REMAP: {
+            struct ftl_dump_rebuild_entry *entry = &ctx->l2p[record->lba];
+            bool can_remap = false;
+
+            if (entry->valid && entry->ppn_raw == record->old_ppn_raw) {
+                can_remap = true;
+            } else if (!entry->valid &&
+                       (record->flags & FTL_DUMP_LOG_FLAG_FORCE)) {
+                can_remap = true;
+            }
+
+            if (!can_remap) {
+                ctx->skipped_records++;
+                break;
+            }
+
+            ret = ftl_dump_rebuild_apply_raw(ctx, record->lba,
+                                             record->new_ppn_raw,
+                                             record->sequence);
+            if (ret != HFSSS_OK && ret != HFSSS_ERR_AGAIN) {
+                return ret;
+            }
+            break;
+        }
+        case FTL_DUMP_LOG_GC_SKIP:
+            ctx->skipped_records++;
+            break;
+        default:
+            return HFSSS_ERR_INVAL;
         }
     }
 
