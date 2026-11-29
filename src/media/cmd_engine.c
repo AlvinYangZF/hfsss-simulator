@@ -2,6 +2,8 @@
 
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "common/mutex.h"
 #include "media/cmd_legality.h"
@@ -10,6 +12,60 @@
 #include "media/nand.h"
 #include "media/nand_profile.h"
 #include "media/timing.h"
+
+/*
+ * HFSSS_FAST_TIMING — skip wall-clock busy-yield waits in the NAND cmd
+ * engine while still advancing EAT timestamps.
+ *
+ * When set to a truthy value (anything other than empty / "0" / "false" /
+ * "off"), engine_wait_until_available_mask and engine_run_array_busy do
+ * not spin on sched_yield() until real NAND program/erase budgets elapse.
+ * Array-busy completes immediately (remaining_ns cleared); EAT stage
+ * updates still run so relative resource ordering is preserved.
+ *
+ * Intended for unit/systest and local GC integrity runs. Leave unset for
+ * QEMU blackbox / perf KPI measurement so wall latency stays honest.
+ *
+ * Cache is process-lifetime; tests that flip the env mid-process must call
+ * nand_cmd_engine_reset_fast_timing_cache_for_testing().
+ */
+static atomic_int g_fast_timing = -1; /* -1 unset, 0 off, 1 on */
+
+static int engine_fast_timing_enabled(void)
+{
+    int v = atomic_load_explicit(&g_fast_timing, memory_order_acquire);
+    if (v == -1) {
+        const char *e = getenv("HFSSS_FAST_TIMING");
+        if (!e || !*e) {
+            v = 0;
+        } else if (strcmp(e, "0") == 0 || strcmp(e, "false") == 0 ||
+                   strcmp(e, "FALSE") == 0 || strcmp(e, "off") == 0 ||
+                   strcmp(e, "OFF") == 0) {
+            v = 0;
+        } else {
+            v = 1;
+        }
+        atomic_store_explicit(&g_fast_timing, v, memory_order_release);
+    }
+    return v;
+}
+
+void nand_cmd_engine_reset_fast_timing_cache_for_testing(void)
+{
+    atomic_store_explicit(&g_fast_timing, -1, memory_order_release);
+}
+
+/* Wall-clock spin used for timed deadlines (EAT ready, suspend overhead).
+ * Event waits (resume/abort acknowledgment) keep yielding regardless. */
+static void engine_wall_spin_until(u64 deadline_ns)
+{
+    if (engine_fast_timing_enabled()) {
+        return;
+    }
+    while (get_time_ns() < deadline_ns) {
+        sched_yield();
+    }
+}
 
 static struct nand_die *engine_get_die(struct nand_device *dev, u32 ch, u32 chip, u32 die)
 {
@@ -140,9 +196,7 @@ static void engine_wait_until_available_mask(struct eat_ctx *eat, enum op_type o
             deadline = d;
         }
     }
-    while (get_time_ns() < deadline) {
-        sched_yield();
-    }
+    engine_wall_spin_until(deadline);
 }
 
 static void eat_update_stage_mask(struct eat_ctx *eat, enum op_type op, u32 ch, u32 chip, u32 die, u32 plane_mask,
@@ -260,14 +314,13 @@ static enum engine_wait_result engine_run_array_busy(struct nand_device *dev, st
                                       sus_ov);
             }
             u64 sus_deadline = get_time_ns() + sus_ov;
-            while (get_time_ns() < sus_deadline) {
-                sched_yield();
-            }
+            engine_wall_spin_until(sus_deadline);
 
             /* Wait for resume or abort. While suspended the die state is
              * DIE_SUSPENDED_*; resume flips it back to *_ARRAY_BUSY. The
              * spin-and-yield pattern bounds CPU cost during test-driven
-             * suspend windows. */
+             * suspend windows. This is an event wait, not a timed budget,
+             * so FAST_TIMING does not short-circuit it. */
             for (;;) {
                 if (atomic_load(&die->cmd_state.abort_epoch) != epoch_at_submit) {
                     return ENGINE_WAIT_ABORT;
@@ -290,6 +343,15 @@ static enum engine_wait_result engine_run_array_busy(struct nand_device *dev, st
             die->cmd_state.array_started_ns = get_time_ns();
             ticket_lock_unlock(&die->die_lock);
             continue;
+        }
+
+        /* Fast timing: complete array-busy without waiting out the wall
+         * NAND budget. EAT was already charged on the submit/setup path. */
+        if (engine_fast_timing_enabled()) {
+            ticket_lock_lock(&die->die_lock);
+            die->cmd_state.remaining_ns = 0;
+            ticket_lock_unlock(&die->die_lock);
+            return ENGINE_WAIT_DONE;
         }
 
         u64 now = get_time_ns();

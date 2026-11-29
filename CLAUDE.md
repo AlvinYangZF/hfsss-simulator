@@ -86,6 +86,16 @@ load. Sites cover FTL (`ftl_{read,write,trim}_page_mt`), HAL
 FTL/HAL/media/NBD boundaries. Output goes to stderr; QEMU blackbox runs
 capture it in the NBD server log.
 
+### HFSSS_FAST_TIMING
+Env gate in `src/media/cmd_engine.c` for NAND array-busy / EAT wall waits.
+Set `HFSSS_FAST_TIMING=1` to skip `sched_yield` busy-spins on program/erase
+budgets while still advancing EAT timestamps (ordering preserved). Default
+off for honest wall latency (blackbox / perf KPI). `make systest` exports
+`HFSSS_FAST_TIMING=1` by default so GC integrity cases finish; override with
+`HFSSS_FAST_TIMING=0`. Related: `HFSSS_SYSTEST_OVERWRITE_SEC` bounds DI/WL
+overwrite phases (default 30s). Cache is process-lifetime; tests that flip
+the env mid-process call `nand_cmd_engine_reset_fast_timing_cache_for_testing()`.
+
 ### HFSSS_DIE_DISP_FORCE_BUSY / HFSSS_DIE_DISP_NOTIFIER_DELAY_NS
 Two env-gated stress knobs for the FTL die-busy wait-queue dispatcher
 (`src/ftl/die_dispatcher.c`). Both default off; getenv result cached

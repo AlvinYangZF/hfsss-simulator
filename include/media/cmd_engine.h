@@ -25,6 +25,9 @@ int nand_cmd_engine_init(struct nand_device *dev, struct eat_ctx *eat, struct ti
                          const struct nand_profile *profile);
 void nand_cmd_engine_cleanup(struct nand_device *dev);
 
+/* Test hook: clear cached HFSSS_FAST_TIMING parse so a later getenv is honored. */
+void nand_cmd_engine_reset_fast_timing_cache_for_testing(void);
+
 int nand_cmd_engine_submit_read(struct nand_device *dev, const struct nand_cmd_target *target,
                                 const struct nand_cmd_ops *ops, void *cb_ctx);
 
