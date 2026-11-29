@@ -29,7 +29,7 @@
 /* ---------------------------------------------------------------
  * Configuration
  * ------------------------------------------------------------- */
-#define RUN_SECONDS        (30 * 60)
+#define RUN_SECONDS_DEFAULT (30 * 60)
 #define LBA_SIZE           4096
 #define IOS_PER_BATCH      64
 #define PROGRESS_INTERVAL  30
@@ -77,6 +77,21 @@ static bool verify_pattern(const void *buf, uint32_t lba_idx, uint64_t gen) {
     return true;
 }
 
+
+static int stress_duration_seconds(int argc, char *argv[], int arg_idx) {
+    int duration = RUN_SECONDS_DEFAULT;
+    const char *env = getenv("HFSSS_STRESS_DURATION_SEC");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v > 0) duration = v;
+    }
+    if (argc > arg_idx) {
+        int v = atoi(argv[arg_idx]);
+        if (v > 0) duration = v;
+    }
+    return duration;
+}
+
 static volatile bool g_stop = false;
 static void handle_sigint(int sig) { (void)sig; g_stop = true; }
 
@@ -90,6 +105,7 @@ int main(int argc, char *argv[]) {
     int trim_pct = 15;
     if (argc >= 2) { read_pct = atoi(argv[1]); }
     if (argc >= 3) { trim_pct = atoi(argv[2]); }
+    int run_seconds = stress_duration_seconds(argc, argv, 3);
     if (read_pct < 0) read_pct = 0;
     if (trim_pct < 0) trim_pct = 0;
     if (read_pct + trim_pct > 100) {
@@ -101,7 +117,7 @@ int main(int argc, char *argv[]) {
     printf("HFSSS 30-Minute Mixed Read/Write/Trim Stress Test\n");
     printf("========================================\n");
     printf("Started  : %s\n", now_ts());
-    printf("Duration : %d minutes\n", RUN_SECONDS / 60);
+    printf("Duration : %d sec (%d min)\n", run_seconds, run_seconds / 60);
     printf("Mix      : %d%% reads / %d%% writes / %d%% trims\n",
            read_pct, write_pct, trim_pct);
     printf("LBA size : %d bytes\n", LBA_SIZE);
@@ -185,7 +201,7 @@ int main(int argc, char *argv[]) {
 
     /* ---- mixed phase ---- */
     uint64_t start_s   = now_s();
-    uint64_t deadline  = start_s + RUN_SECONDS;
+    uint64_t deadline  = start_s + (uint64_t)run_seconds;
     uint64_t last_prog = start_s;
 
     uint64_t total_writes      = 0;

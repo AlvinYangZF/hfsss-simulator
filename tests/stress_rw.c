@@ -20,7 +20,7 @@
 /* ---------------------------------------------------------------
  * Configuration
  * ------------------------------------------------------------- */
-#define RUN_SECONDS        (15 * 60)   /* 15 minutes */
+#define RUN_SECONDS_DEFAULT (15 * 60)   /* 15 minutes */
 #define LBA_SIZE           4096
 #define IOS_PER_BATCH      64          /* writes before a verify pass */
 #define VERIFY_RATIO       4           /* verify every Nth batch */
@@ -71,20 +71,36 @@ static bool verify_pattern(const void *buf, uint32_t lba_idx, uint64_t gen) {
     return true;
 }
 
+
+static int stress_duration_seconds(int argc, char *argv[], int arg_idx) {
+    int duration = RUN_SECONDS_DEFAULT;
+    const char *env = getenv("HFSSS_STRESS_DURATION_SEC");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v > 0) duration = v;
+    }
+    if (argc > arg_idx) {
+        int v = atoi(argv[arg_idx]);
+        if (v > 0) duration = v;
+    }
+    return duration;
+}
+
 static volatile bool g_stop = false;
 static void handle_sigint(int sig) { (void)sig; g_stop = true; }
 
 /* ---------------------------------------------------------------
  * main
  * ------------------------------------------------------------- */
-int main(void) {
+int main(int argc, char *argv[]) {
     signal(SIGINT, handle_sigint);
+    int run_seconds = stress_duration_seconds(argc, argv, 1);
 
     printf("========================================\n");
     printf("HFSSS 15-Minute Random Write Stress Test\n");
     printf("========================================\n");
     printf("Started  : %s\n", now_ts());
-    printf("Duration : %d minutes\n", RUN_SECONDS / 60);
+    printf("Duration : %d sec (%d min)\n", run_seconds, run_seconds / 60);
     printf("LBA size : %d bytes\n", LBA_SIZE);
     printf("Batch    : %d writes, verify every %d batches\n",
            IOS_PER_BATCH, VERIFY_RATIO);
@@ -159,7 +175,7 @@ int main(void) {
 
     /* ---- stress loop ---- */
     uint64_t start_s   = now_s();
-    uint64_t deadline  = start_s + RUN_SECONDS;
+    uint64_t deadline  = start_s + (uint64_t)run_seconds;
     uint64_t last_prog = start_s;
 
     uint64_t total_writes   = 0;
