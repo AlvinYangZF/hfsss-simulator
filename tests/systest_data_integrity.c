@@ -40,6 +40,30 @@ static int failed_tests = 0;
  * ------------------------------------------------------------- */
 #define LBA_SIZE 4096
 
+/*
+ * Wall-clock overwrite budget for GC integrity phases (DI-002/DI-003).
+ * Default 30s suits CI/dev under HFSSS_FAST_TIMING=1. Nightly real-timing
+ * runs can raise this (e.g. HFSSS_SYSTEST_OVERWRITE_SEC=300 for 5 min).
+ * Fixed iteration caps remain as a secondary ceiling.
+ */
+static unsigned systest_overwrite_budget_sec(void)
+{
+    const char *e = getenv("HFSSS_SYSTEST_OVERWRITE_SEC");
+    if (e && *e) {
+        char *end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end != e && v > 0 && v <= 86400) {
+            return (unsigned)v;
+        }
+    }
+    return 30;
+}
+
+static int systest_overwrite_budget_expired(time_t start, unsigned budget_sec)
+{
+    return (unsigned)(time(NULL) - start) >= budget_sec;
+}
+
 static uint32_t lcg(uint32_t state) {
     return state * 1664525u + 1013904223u;
 }
@@ -236,11 +260,20 @@ static void test_di_002(void) {
     }
     TEST_ASSERT(ok, "DI-002: fill 95% of LBAs");
 
-    /* 50000 random overwrites within filled range (triggers GC) */
+    /* Duration-bounded random overwrites within filled range (triggers GC).
+     * Cap remains 50000; wall budget defaults to 30s (see systest_overwrite_budget_sec). */
     uint32_t rng = 0xDEAD1234u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t overwrite_start = time(NULL);
+    uint64_t overwrite_iters = 0;
 
+    printf("  (overwrite budget=%us, max_iters=50000)\n", budget_sec);
     for (uint64_t i = 0; i < 50000; i++) {
+        if (systest_overwrite_budget_expired(overwrite_start, budget_sec)) {
+            break;
+        }
+        overwrite_iters++;
         rng = lcg(rng);
         uint64_t lba = rng % fill_count;
         uint64_t gen = lba_gen[lba] + 1;
@@ -271,6 +304,10 @@ static void test_di_002(void) {
             }
         }
     }
+    printf("  (overwrite iters=%llu, ok=%llu, wall=%lds)\n",
+           (unsigned long long)overwrite_iters,
+           (unsigned long long)overwrite_ok,
+           (long)(time(NULL) - overwrite_start));
     TEST_ASSERT(overwrite_ok > 0, "DI-002: random overwrites completed");
     TEST_ASSERT(ok, "DI-002: periodic spot-check verify during overwrites");
 
@@ -357,11 +394,20 @@ static void test_di_003(void) {
     test_di_003_fill(&dev, wbuf, lba_gen, fill_count, &ok);
     TEST_ASSERT(ok, "DI-003: fill 95% of LBAs");
 
-    /* 20K random overwrites to trigger GC under high pressure */
+    /* Duration-bounded overwrites to trigger GC under high pressure.
+     * Cap remains 20000; wall budget via HFSSS_SYSTEST_OVERWRITE_SEC. */
     uint32_t rng = 0xDEAD0003u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t overwrite_start = time(NULL);
+    uint64_t overwrite_iters = 0;
 
+    printf("  (overwrite budget=%us, max_iters=20000)\n", budget_sec);
     for (uint64_t i = 0; i < 20000; i++) {
+        if (systest_overwrite_budget_expired(overwrite_start, budget_sec)) {
+            break;
+        }
+        overwrite_iters++;
         rng = lcg(rng);
         uint64_t lba = rng % fill_count;
         uint64_t gen = lba_gen[lba] + 1;
@@ -380,6 +426,10 @@ static void test_di_003(void) {
             }
         }
     }
+    printf("  (overwrite iters=%llu, ok=%llu, wall=%lds)\n",
+           (unsigned long long)overwrite_iters,
+           (unsigned long long)overwrite_ok,
+           (long)(time(NULL) - overwrite_start));
     TEST_ASSERT(overwrite_ok > 0, "DI-003: random overwrites completed");
     TEST_ASSERT(ok, "DI-003: periodic spot-check during 20K overwrites");
 

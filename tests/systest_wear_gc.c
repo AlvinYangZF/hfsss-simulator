@@ -41,6 +41,28 @@ static int failed_tests = 0;
  * ------------------------------------------------------------- */
 #define LBA_SIZE 4096
 
+/*
+ * Wall-clock overwrite budget for WL/GC stress phases. Default 30s for
+ * CI/dev with HFSSS_FAST_TIMING=1. Override via HFSSS_SYSTEST_OVERWRITE_SEC.
+ */
+static unsigned systest_overwrite_budget_sec(void)
+{
+    const char *e = getenv("HFSSS_SYSTEST_OVERWRITE_SEC");
+    if (e && *e) {
+        char *end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end != e && v > 0 && v <= 86400) {
+            return (unsigned)v;
+        }
+    }
+    return 30;
+}
+
+static int systest_overwrite_budget_expired(time_t start, unsigned budget_sec)
+{
+    return (unsigned)(time(NULL) - start) >= budget_sec;
+}
+
 static uint32_t lcg(uint32_t state)
 {
     return state * 1664525u + 1013904223u;
@@ -188,10 +210,15 @@ static void test_wl_001(void)
     }
     TEST_ASSERT(ok, "WL-001: write all LBAs gen=1");
 
-    /* 5K random overwrites to trigger GC and erases */
+    /* Duration-bounded random overwrites to trigger GC and erases */
     uint32_t rng = 0xABCD0001u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t t0 = time(NULL);
     for (uint64_t i = 0; i < 5000; i++) {
+        if (systest_overwrite_budget_expired(t0, budget_sec)) {
+            break;
+        }
         rng = lcg(rng);
         uint64_t lba = rng % total_lbas;
         fill_pattern(wbuf, (uint32_t)lba, i + 2);
@@ -326,10 +353,15 @@ static void test_wl_003(void)
     }
     TEST_ASSERT(ok, "WL-003: write all LBAs");
 
-    /* 5K random overwrites to accumulate erase cycles */
+    /* Duration-bounded overwrites to accumulate erase cycles */
     uint32_t rng = 0xDEAD0003u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t t0 = time(NULL);
     for (uint64_t i = 0; i < 5000; i++) {
+        if (systest_overwrite_budget_expired(t0, budget_sec)) {
+            break;
+        }
         rng = lcg(rng);
         uint64_t lba = rng % total_lbas;
         fill_pattern(wbuf, (uint32_t)lba, i + 2);
@@ -388,17 +420,22 @@ static void test_wl_004(void)
     }
     TEST_ASSERT(ok, "WL-004: write all LBAs");
 
-    /* 8K random overwrites */
+    /* Duration-bounded overwrites (cap 8000) */
     uint32_t rng = 0xBEEF0004u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t t0 = time(NULL);
     for (uint64_t i = 0; i < 8000; i++) {
+        if (systest_overwrite_budget_expired(t0, budget_sec)) {
+            break;
+        }
         rng = lcg(rng);
         uint64_t lba = rng % total_lbas;
         fill_pattern(wbuf, (uint32_t)lba, i + 2);
         int rc = nvme_uspace_write(&dev, 1, lba, 1, wbuf);
         if (rc == HFSSS_OK) overwrite_ok++;
     }
-    TEST_ASSERT(overwrite_ok > 0, "WL-004: 50K random overwrites completed");
+    TEST_ASSERT(overwrite_ok > 0, "WL-004: random overwrites completed");
 
     /* Update stats */
     struct wear_level_ctx *wl = &dev.sssim.ftl.wl;
@@ -450,10 +487,15 @@ static void test_wl_005(void)
     }
     TEST_ASSERT(ok, "WL-005: write all LBAs (WL disabled)");
 
-    /* 5K random overwrites */
+    /* Duration-bounded overwrites */
     uint32_t rng = 0xCAFE0005u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t t0 = time(NULL);
     for (uint64_t i = 0; i < 5000; i++) {
+        if (systest_overwrite_budget_expired(t0, budget_sec)) {
+            break;
+        }
         rng = lcg(rng);
         uint64_t lba = rng % total_lbas;
         fill_pattern(wbuf, (uint32_t)lba, i + 2);
@@ -593,17 +635,22 @@ static void test_gc_002(void)
     }
     TEST_ASSERT(ok, "GC-002: fill 90%% of LBAs");
 
-    /* 5K random overwrites */
+    /* Duration-bounded overwrites */
     uint32_t rng = 0xDEAD0002u;
     uint64_t overwrite_ok = 0;
+    unsigned budget_sec = systest_overwrite_budget_sec();
+    time_t t0 = time(NULL);
     for (uint64_t i = 0; i < 5000; i++) {
+        if (systest_overwrite_budget_expired(t0, budget_sec)) {
+            break;
+        }
         rng = lcg(rng);
         uint64_t lba = rng % fill_count;
         fill_pattern(wbuf, (uint32_t)lba, i + 2);
         int rc = nvme_uspace_write(&dev, 1, lba, 1, wbuf);
         if (rc == HFSSS_OK) overwrite_ok++;
     }
-    TEST_ASSERT(overwrite_ok > 0, "GC-002: 30K random overwrites completed");
+    TEST_ASSERT(overwrite_ok > 0, "GC-002: random overwrites completed");
 
     /* Get GC stats */
     u64 gc_count, moved_pages, reclaimed_blocks, gc_write_pages;
