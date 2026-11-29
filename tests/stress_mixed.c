@@ -21,7 +21,7 @@
 /* ---------------------------------------------------------------
  * Configuration
  * ------------------------------------------------------------- */
-#define RUN_SECONDS        (10 * 60)   /* 10 minutes */
+#define RUN_SECONDS_DEFAULT (10 * 60)   /* 10 minutes */
 #define LBA_SIZE           4096
 #define IOS_PER_BATCH      64
 #define PROGRESS_INTERVAL  30          /* print progress every N seconds */
@@ -67,6 +67,21 @@ static bool verify_pattern(const void *buf, uint32_t lba_idx, uint64_t gen) {
     return true;
 }
 
+
+static int stress_duration_seconds(int argc, char *argv[], int arg_idx) {
+    int duration = RUN_SECONDS_DEFAULT;
+    const char *env = getenv("HFSSS_STRESS_DURATION_SEC");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v > 0) duration = v;
+    }
+    if (argc > arg_idx) {
+        int v = atoi(argv[arg_idx]);
+        if (v > 0) duration = v;
+    }
+    return duration;
+}
+
 static volatile bool g_stop = false;
 static void handle_sigint(int sig) { (void)sig; g_stop = true; }
 
@@ -76,7 +91,7 @@ static void handle_sigint(int sig) { (void)sig; g_stop = true; }
 int main(int argc, char *argv[]) {
     signal(SIGINT, handle_sigint);
 
-    /* Optional first argument: read percentage (0-100, default 50). */
+    /* Optional args: [read_pct [duration_sec]]. */
     int read_ratio = 50;
     if (argc >= 2) {
         read_ratio = atoi(argv[1]);
@@ -84,11 +99,13 @@ int main(int argc, char *argv[]) {
         if (read_ratio > 100) read_ratio = 100;
     }
 
+    int run_seconds = stress_duration_seconds(argc, argv, 2);
+
     printf("========================================\n");
     printf("HFSSS 10-Minute Mixed Read/Write Stress Test\n");
     printf("========================================\n");
     printf("Started  : %s\n", now_ts());
-    printf("Duration : %d minutes\n", RUN_SECONDS / 60);
+    printf("Duration : %d sec (%d min)\n", run_seconds, run_seconds / 60);
     printf("Mix      : %d%% reads / %d%% writes\n",
            read_ratio, 100 - read_ratio);
     printf("LBA size : %d bytes\n", LBA_SIZE);
@@ -152,7 +169,7 @@ int main(int argc, char *argv[]) {
 
     /* ---- stress loop ---- */
     uint64_t start_s   = now_s();
-    uint64_t deadline  = start_s + RUN_SECONDS;
+    uint64_t deadline  = start_s + (uint64_t)run_seconds;
     uint64_t last_prog = start_s;
 
     uint64_t total_writes  = 0;
@@ -194,7 +211,7 @@ int main(int argc, char *argv[]) {
 
     /* Reset start/deadline to measure the active mixed phase only. */
     start_s   = now_s();
-    deadline  = start_s + RUN_SECONDS;
+    deadline  = start_s + (uint64_t)run_seconds;
     last_prog = start_s;
 
     while (!g_stop && now_s() < deadline) {
